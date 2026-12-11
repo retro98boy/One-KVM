@@ -263,9 +263,27 @@ mod integration_tests {
         events: Mutex<Vec<String>>,
         entered: Notify,
         proceed: Notify,
+        changed: Notify,
         pressed: AtomicBool,
         runtime: watch::Sender<()>,
     }
+
+    impl Backend {
+        async fn wait_for_released_events(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let changed = self.changed.notified();
+                    if self.events.lock().len() >= count && !self.pressed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    changed.await;
+                }
+            })
+            .await
+            .expect("HID worker should deliver and release all queued events");
+        }
+    }
+
     #[async_trait::async_trait]
     impl HidBackend for Backend {
         async fn init(&self) -> crate::Result<()> {
@@ -279,6 +297,7 @@ mod integration_tests {
                 matches!(event.event_type, KeyEventType::Down),
                 Ordering::SeqCst,
             );
+            self.changed.notify_one();
             if event.key == CanonicalKey::KeyA && matches!(event.event_type, KeyEventType::Down) {
                 self.entered.notify_one();
                 self.proceed.notified().await;
@@ -296,6 +315,7 @@ mod integration_tests {
         async fn reset(&self) -> crate::Result<()> {
             self.events.lock().push("reset".into());
             self.pressed.store(false, Ordering::SeqCst);
+            self.changed.notify_one();
             Ok(())
         }
         async fn shutdown(&self) -> crate::Result<()> {
@@ -330,6 +350,7 @@ mod integration_tests {
             events: Mutex::new(Vec::new()),
             entered: Notify::new(),
             proceed: Notify::new(),
+            changed: Notify::new(),
             pressed: AtomicBool::new(false),
             runtime: watch::channel(()).0,
         });
@@ -388,6 +409,7 @@ mod integration_tests {
         for job in pending {
             assert_eq!(job.await.unwrap().is_error, Some(false));
         }
+        backend.wait_for_released_events(4).await;
         assert!(!backend.pressed.load(Ordering::SeqCst));
         assert_eq!(
             *backend.events.lock(),
@@ -407,6 +429,14 @@ mod integration_tests {
         let partial = partial.structured_content.unwrap();
         assert_eq!(partial["completed_actions"], 1);
         assert_eq!(partial["failed_action_index"], 1);
+        backend.wait_for_released_events(8).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hid.test_input_recovering() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("HID recovery barrier should clear after release");
         assert!(!backend.pressed.load(Ordering::SeqCst));
         assert_eq!(backend.events.lock().last().unwrap(), "reset");
         // Hold a snapshot request so capture deterministically fails as busy,
@@ -423,6 +453,7 @@ mod integration_tests {
         assert_eq!(value["success"], true);
         assert_eq!(value["completed_actions"], 1);
         assert!(value.get("screenshot_error").is_some());
+        backend.wait_for_released_events(10).await;
         assert_eq!(backend.events.lock().last().unwrap(), "KeyB:Up");
         drop(pending_snapshot);
         hid.shutdown().await.unwrap();

@@ -546,6 +546,11 @@ impl HidController {
         .await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_input_recovering(&self) -> bool {
+        self.hid_tx.recovering()
+    }
+
     async fn start_event_worker(&self) {
         let mut worker_guard = self.hid_worker.lock().await;
         if worker_guard.is_some() {

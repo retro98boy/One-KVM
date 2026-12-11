@@ -86,6 +86,11 @@ impl Drop for AdmissionGuard {
 }
 
 impl<T> Sender<T> {
+    #[cfg(test)]
+    pub fn recovering(&self) -> bool {
+        self.shared.recovering()
+    }
+
     pub async fn send(&self, event: T) -> Result<(), SendError> {
         let mut cancellation = AdmissionGuard {
             shared: self.shared.clone(),
