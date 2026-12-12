@@ -39,7 +39,7 @@ use super::encoder_state::{
 use super::frame_mailbox::{FrameMailbox, PipelineFrame, PublishResult};
 use super::mjpeg_admission::{MjpegAdmissionPolicy, MjpegAdmissionStage, MjpegDropReason};
 
-#[cfg(all(target_os = "linux", feature = "rkmpp"))]
+#[cfg(target_os = "linux")]
 #[path = "dmabuf.rs"]
 mod dmabuf;
 
@@ -587,7 +587,11 @@ impl SharedVideoPipeline {
             .and_then(|depth| depth.parse::<usize>().ok())
             .map(|depth| depth.clamp(1, 8))
             .unwrap_or_else(|| {
-                // RKMPP can produce bursts that briefly outpace the transport.
+                // Hardware DMA encoders can briefly outpace the transport.
+                #[cfg(target_os = "linux")]
+                if dmabuf::eligible_v4l2(&config) {
+                    return 3;
+                }
                 #[cfg(all(target_os = "linux", feature = "rkmpp"))]
                 if config.encoder_backend == Some(EncoderBackend::Rkmpp)
                     || dmabuf::eligible(&config)
@@ -1152,27 +1156,73 @@ impl SharedVideoPipeline {
 
         #[cfg(all(target_os = "linux", feature = "rkmpp"))]
         if dmabuf::eligible(&config) {
-            if let Some(stream) = preopened.as_ref().filter(|s| s.supports_rkmpp_dmabuf()) {
-                match dmabuf::prepare(stream, &config) {
-                    Ok(encoder) => {
-                        return dmabuf::start(
-                            self.clone(),
-                            preopened.take().expect("preopened DMA capture"),
-                            encoder,
-                            config,
-                            device_path,
-                            buffer_count,
-                            BridgeContext::from_parts(
-                                subdev_path,
-                                parse_bridge_kind(bridge_kind.as_deref()),
-                            ),
-                        );
+            if let Some(stream) = preopened.take() {
+                if stream.supports_rkmpp_dmabuf() {
+                    match dmabuf::prepare(&stream, &config) {
+                        Ok(encoder) => {
+                            return dmabuf::start(
+                                self.clone(),
+                                Some((stream, encoder)),
+                                dmabuf::DmaKind::Rkmpp,
+                                config,
+                                device_path,
+                                buffer_count,
+                                BridgeContext::from_parts(
+                                    subdev_path,
+                                    parse_bridge_kind(bridge_kind.as_deref()),
+                                ),
+                            );
+                        }
+                        Err(error) => warn!(
+                            "RKMPP DMA unavailable; using existing copy pipeline: {}",
+                            error
+                        ),
                     }
-                    Err(error) => warn!(
-                        "RKMPP DMA unavailable; using existing copy pipeline: {}",
-                        error
-                    ),
                 }
+                preopened = Some(stream);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if dmabuf::eligible_v4l2(&config) {
+            let prepared = if let Some(mut stream) = preopened.take() {
+                match dmabuf::prepare_v4l2(&mut stream, &config) {
+                    Ok(encoder) => Some((stream, encoder)),
+                    Err(error) => {
+                        // Preparation can stop/reallocate capture. Drop it so
+                        // the copy pipeline opens a fresh stream on fallback.
+                        warn!("V4L2 DMA unavailable; using copy pipeline: {}", error);
+                        drop(stream);
+                        None
+                    }
+                }
+            } else {
+                return dmabuf::start(
+                    self.clone(),
+                    None,
+                    dmabuf::DmaKind::V4l2,
+                    config,
+                    device_path,
+                    buffer_count,
+                    BridgeContext::from_parts(
+                        subdev_path,
+                        parse_bridge_kind(bridge_kind.as_deref()),
+                    ),
+                );
+            };
+            if let Some(prepared) = prepared {
+                return dmabuf::start(
+                    self.clone(),
+                    Some(prepared),
+                    dmabuf::DmaKind::V4l2,
+                    config,
+                    device_path,
+                    buffer_count,
+                    BridgeContext::from_parts(
+                        subdev_path,
+                        parse_bridge_kind(bridge_kind.as_deref()),
+                    ),
+                );
             }
         }
 

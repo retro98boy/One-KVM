@@ -38,6 +38,12 @@
 
 具体功能可用性取决于运行平台、硬件与驱动。
 
+在 Linux 上，V4L2 M2M H.264 可以通过 DMA-BUF 将单内存平面的原始采集帧
+直接交给兼容的编码器，避免 CPU 复制原始帧。采集和编码驱动必须分别支持
+DMA-BUF 导出和导入，并且图像布局一致；不满足条件时会回退到原有复制路径。
+设置 `ONE_KVM_V4L2_DMABUF=0` 可关闭该路径。编码后的数据
+和截图仍可能被复制。
+
 ## 安装使用
 
 预编译文件在 [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases)。

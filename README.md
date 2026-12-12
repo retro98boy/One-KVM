@@ -38,6 +38,13 @@ Full documentation is available at the [One-KVM Rust documentation site](https:/
 
 Feature availability depends on the platform, hardware, and drivers.
 
+On Linux, V4L2 M2M H.264 can share single-memory-plane raw capture buffers
+with a compatible encoder via DMA-BUF, without copying raw frames on the CPU.
+Both drivers must support DMA-BUF export/import and agree on the image layout;
+otherwise One-KVM uses the existing copy path. Set `ONE_KVM_V4L2_DMABUF=0`
+to disable this path. Encoded packets and snapshots
+can still be copied.
+
 ## Installation
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases).

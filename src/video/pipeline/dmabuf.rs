@@ -1,39 +1,71 @@
-//! RKMPP-only capture/encode worker. Raw buffer ownership never crosses into a
-//! latest-frame slot or a network subscriber. Other encoders use shared.rs.
+//! Synchronous DMA capture/encode worker. The capture buffer is returned only
+//! after the encoder finishes reading it; other encoders use shared.rs.
 use super::*;
 use crate::video::capture::status::capture_recovery_status;
 use crate::video::codec::registry::EncoderRegistry;
+use crate::video::codec::v4l2_dmabuf::V4l2DmaEncoder;
+#[cfg(feature = "rkmpp")]
 use hwcodec::rkmpp_dmabuf::{DmaEncoder as RkmppEncoder, DmaEncoderConfig, DmaFormat};
-use std::os::fd::OwnedFd;
+
+#[derive(Clone, Copy)]
+pub(super) enum DmaKind {
+    V4l2,
+    #[cfg(feature = "rkmpp")]
+    Rkmpp,
+}
+
+impl DmaKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::V4l2 => "V4L2",
+            #[cfg(feature = "rkmpp")]
+            Self::Rkmpp => "RKMPP",
+        }
+    }
+}
 
 pub(super) enum DmaEncoder {
+    V4l2(V4l2DmaEncoder),
+    #[cfg(feature = "rkmpp")]
     Rkmpp(RkmppEncoder),
 }
 
 impl DmaEncoder {
     fn reconfigure(&mut self, bitrate: u32, gop: u32) -> std::result::Result<(), String> {
         match self {
+            Self::V4l2(encoder) => encoder.reconfigure(bitrate, gop),
+            #[cfg(feature = "rkmpp")]
             Self::Rkmpp(encoder) => encoder.reconfigure(bitrate, gop),
-        }
-    }
-
-    unsafe fn encode(
-        &mut self,
-        index: usize,
-        bytes_used: usize,
-        fresh_fd: Option<OwnedFd>,
-        pts_ms: i64,
-        force_idr: bool,
-    ) -> std::result::Result<Vec<u8>, String> {
-        match self {
-            // SAFETY: The caller holds the capture buffer's dequeue lease through this call.
-            Self::Rkmpp(encoder) => unsafe {
-                encoder.encode(index, bytes_used, fresh_fd, pts_ms, force_idr)
-            },
         }
     }
 }
 
+pub(super) fn eligible_v4l2(config: &SharedVideoPipelineConfig) -> bool {
+    if !crate::video::codec::v4l2_common::dmabuf_enabled()
+        || config.output_codec != VideoEncoderType::H264
+        || config.input_format.is_compressed()
+    {
+        return false;
+    }
+    // An explicitly selected V4L2 backend does not require FFmpeg's V4L2
+    // probe: the DMA path discovers and configures the encoder itself.
+    let selected = config.encoder_backend.or_else(|| {
+        EncoderRegistry::global()
+            .best_available_encoder(config.output_codec)
+            .map(|encoder| encoder.backend)
+    });
+    selected == Some(EncoderBackend::V4l2m2m)
+}
+
+pub(super) fn prepare_v4l2(
+    stream: &mut CaptureStream,
+    config: &SharedVideoPipelineConfig,
+) -> Result<DmaEncoder> {
+    V4l2DmaEncoder::new(stream, config.fps, config.bitrate_kbps(), config.gop_size())
+        .map(DmaEncoder::V4l2)
+}
+
+#[cfg(feature = "rkmpp")]
 pub(super) fn eligible(config: &SharedVideoPipelineConfig) -> bool {
     if std::env::var("ONE_KVM_RKMPP_DMABUF").as_deref() == Ok("0") {
         return false;
@@ -58,6 +90,7 @@ pub(super) fn eligible(config: &SharedVideoPipelineConfig) -> bool {
     )
 }
 
+#[cfg(feature = "rkmpp")]
 pub(super) fn prepare(
     stream: &CaptureStream,
     config: &SharedVideoPipelineConfig,
@@ -117,15 +150,15 @@ impl Drop for Completion {
         self.0.clear_cmd_tx();
         let _ = self.0.encoder_done.send(true);
         let _ = self.0.running.send(false);
-        info!("RKMPP capture/encode worker stopped and device resources released");
+        info!("DMA capture/encode worker stopped and device resources released");
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     pipeline: Arc<SharedVideoPipeline>,
-    stream: CaptureStream,
-    encoder: DmaEncoder,
+    initial: Option<(CaptureStream, DmaEncoder)>,
+    kind: DmaKind,
     config: SharedVideoPipelineConfig,
     device: std::path::PathBuf,
     buffer_count: u32,
@@ -137,39 +170,42 @@ pub(super) fn start(
     let _ = pipeline.encoder_done.send(false);
     let _ = pipeline.running.send(true);
     let worker = pipeline.clone();
-    info!(
-        "RKMPP DMA candidate: device={} format={:?} resolution={:?} stride={}",
-        device.display(),
-        stream.format(),
-        stream.resolution(),
-        stream.stride()
-    );
-    let active = ActiveCapture {
+    let active = initial.map(|(stream, encoder)| ActiveCapture {
         encoder: Some(CaptureEncoder::Dma(encoder)),
         stream,
-    };
+    });
     let result = std::thread::Builder::new()
-        .name("rkmpp-dmabuf".into())
+        .name("video-dmabuf".into())
         .spawn(move || {
             let _completion = Completion(worker.clone());
-            if let Err(error) = run(&worker, active, config, device, buffer_count, bridge, rx) {
-                error!("RKMPP DMA worker failed: {}", error);
+            if let Err(error) = run(
+                &worker,
+                active,
+                kind,
+                config,
+                device,
+                buffer_count,
+                bridge,
+                rx,
+            ) {
+                error!("{} DMA worker failed: {}", kind.name(), error);
             }
         });
     if let Err(error) = result {
         drop(Completion(pipeline));
         return Err(AppError::VideoError(format!(
-            "Failed to start RKMPP DMA worker: {error}"
+            "Failed to start DMA worker: {error}"
         )));
     }
-    info!("RKMPP DMA capture path active: no CPU raw-frame copies (ONE_KVM_RKMPP_DMABUF=0 disables it)");
+    info!("{} DMA capture/encode worker started", kind.name());
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     pipeline: &Arc<SharedVideoPipeline>,
-    initial: ActiveCapture,
+    initial: Option<ActiveCapture>,
+    kind: DmaKind,
     mut config: SharedVideoPipelineConfig,
     device: std::path::PathBuf,
     buffer_count: u32,
@@ -177,7 +213,7 @@ fn run(
     mut commands: mpsc::UnboundedReceiver<PipelineCmd>,
 ) -> Result<()> {
     let policy = CaptureRecoveryPolicy::new(config.control_mode);
-    let mut active = Some(initial);
+    let mut active = initial;
     let mut allow_dma = true;
     let mut failures = 0u32;
     let mut idle_since: Option<Instant> = None;
@@ -212,7 +248,8 @@ fn run(
                             encoder.reconfigure(config.bitrate_kbps(), config.gop_size().max(1))
                         {
                             warn!(
-                                "RKMPP DMA reconfigure failed, using copy encoder: {}",
+                                "{} DMA reconfigure failed, using copy encoder: {}",
+                                kind.name(),
                                 error
                             );
                             capture.fallback(&config)?;
@@ -239,7 +276,7 @@ fn run(
                 config.control_mode,
                 is_device_lost_message,
             ) {
-                CaptureOpenResult::Opened(stream) => {
+                CaptureOpenResult::Opened(mut stream) => {
                     if stream.resolution() != config.resolution
                         || stream.format() != config.input_format
                     {
@@ -251,17 +288,34 @@ fn run(
                     // Update only timing: a concurrently queued bitrate command
                     // must retain the user's latest preset in the shared config.
                     pipeline.config.blocking_write().fps = config.fps;
-                    let encoder = if allow_dma && stream.supports_rkmpp_dmabuf() {
-                        match prepare(&stream, &config) {
-                            Ok(encoder) => CaptureEncoder::Dma(encoder),
-                            Err(error) => {
-                                warn!("RKMPP DMA reopen failed, using copy encoder: {}", error);
-                                allow_dma = false;
-                                CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
+                    let prepared = if allow_dma {
+                        match kind {
+                            DmaKind::V4l2 => Some(prepare_v4l2(&mut stream, &config)),
+                            #[cfg(feature = "rkmpp")]
+                            DmaKind::Rkmpp if stream.supports_rkmpp_dmabuf() => {
+                                Some(prepare(&stream, &config))
                             }
+                            #[cfg(feature = "rkmpp")]
+                            DmaKind::Rkmpp => None,
                         }
                     } else {
-                        CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
+                        None
+                    };
+                    let encoder = match prepared {
+                        Some(Ok(encoder)) => CaptureEncoder::Dma(encoder),
+                        Some(Err(error)) => {
+                            warn!(
+                                "{} DMA setup failed, reopening capture for copy encoder: {}",
+                                kind.name(),
+                                error
+                            );
+                            allow_dma = false;
+                            // DMA setup may have stopped and reallocated capture.
+                            // Drop it before reopening the ordinary copy path.
+                            drop(stream);
+                            continue;
+                        }
+                        None => CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?)),
                     };
                     active = Some(ActiveCapture {
                         encoder: Some(encoder),
@@ -309,10 +363,12 @@ fn run(
         let reservations = pipeline.reserve_outputs();
         let result = if reservations.as_ref().is_none_or(Vec::is_empty) {
             match capture.encoder.as_mut().expect("active encoder") {
-                CaptureEncoder::Dma(_) => capture
-                    .stream
-                    .with_next_dmabuf(|_, _, _| ())
-                    .map(|_| Ok(Vec::new())),
+                CaptureEncoder::Dma(encoder) => match encoder {
+                    DmaEncoder::V4l2(_) => capture.stream.with_next_v4l2_dmabuf(|_, _| ()),
+                    #[cfg(feature = "rkmpp")]
+                    DmaEncoder::Rkmpp(_) => capture.stream.with_next_dmabuf(|_, _, _| ()),
+                }
+                .map(|_| Ok(Vec::new())),
                 CaptureEncoder::Copy(_) => {
                     let mut raw = buffer_pool.take(0);
                     let result = capture.stream.next_into(&mut raw).map(|_| Ok(Vec::new()));
@@ -323,49 +379,63 @@ fn run(
         } else {
             match capture.encoder.as_mut().expect("active encoder") {
                 CaptureEncoder::Dma(encoder) => {
-                    let pts = pipeline.pts_ms();
-                    capture
-                        .stream
-                        .with_next_dmabuf(|index, bytes_used, fresh_fd| {
-                            let keyframe =
-                                pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
-                            // The callback holds the dequeue lease until native encode
-                            // completes (or destroys MPP on error), before QBUF.
-                            unsafe { encoder.encode(index, bytes_used, fresh_fd, pts, keyframe) }
-                        })
-                        .map(|(_, packet)| {
-                            packet
-                                .map(|packet| {
-                                    let data = Bytes::from(packet);
-                                    let is_keyframe = match config.output_codec {
-                                        VideoEncoderType::H264 => {
-                                            h264_bitstream::is_keyframe(&data)
-                                        }
-                                        VideoEncoderType::H265 => {
-                                            h265_bitstream::is_keyframe(&data)
-                                        }
-                                        _ => false,
-                                    };
-                                    let (data, is_keyframe) = pipeline
-                                        .inspect_and_parameterize_packet(
-                                            config.output_codec,
-                                            data,
-                                            is_keyframe,
-                                        );
-                                    vec![EncodedVideoFrame {
-                                        data,
-                                        pts_ms: pts,
-                                        is_keyframe,
-                                        sequence: pipeline.sequence.fetch_add(1, Ordering::Relaxed)
-                                            + 1,
-                                        duration: Duration::from_micros(
-                                            1_000_000 / config.fps.max(1) as u64,
-                                        ),
-                                        codec: config.output_codec,
-                                    }]
+                    let result = match encoder {
+                        DmaEncoder::V4l2(encoder) => {
+                            capture.stream.with_next_v4l2_dmabuf(|index, bytes_used| {
+                                let pts = pipeline.pts_ms();
+                                let keyframe =
+                                    pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
+                                encoder
+                                    .encode(index, bytes_used, pts, keyframe)
+                                    .map(|packet| Some((pts, packet)))
+                            })
+                        }
+                        #[cfg(feature = "rkmpp")]
+                        DmaEncoder::Rkmpp(encoder) => {
+                            capture
+                                .stream
+                                .with_next_dmabuf(|index, bytes_used, fresh_fd| {
+                                    let pts = pipeline.pts_ms();
+                                    let keyframe =
+                                        pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
+                                    // SAFETY: the capture lease holds this DMA buffer until MPP finishes.
+                                    unsafe {
+                                        encoder.encode(index, bytes_used, fresh_fd, pts, keyframe)
+                                    }
+                                    .map(|packet| Some((pts, packet)))
                                 })
-                                .map_err(AppError::VideoError)
-                        })
+                        }
+                    };
+                    result.map(|(_, packet)| {
+                        packet
+                            .map(|packet| {
+                                let Some((pts, packet)) = packet else {
+                                    return Vec::new();
+                                };
+                                let data = Bytes::from(packet);
+                                let is_keyframe = match config.output_codec {
+                                    VideoEncoderType::H264 => h264_bitstream::is_keyframe(&data),
+                                    VideoEncoderType::H265 => h265_bitstream::is_keyframe(&data),
+                                    _ => false,
+                                };
+                                let (data, is_keyframe) = pipeline.inspect_and_parameterize_packet(
+                                    config.output_codec,
+                                    data,
+                                    is_keyframe,
+                                );
+                                vec![EncodedVideoFrame {
+                                    data,
+                                    pts_ms: pts,
+                                    is_keyframe,
+                                    sequence: pipeline.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+                                    duration: Duration::from_micros(
+                                        1_000_000 / config.fps.max(1) as u64,
+                                    ),
+                                    codec: config.output_codec,
+                                }]
+                            })
+                            .map_err(AppError::VideoError)
+                    })
                 }
                 CaptureEncoder::Copy(encoder) => {
                     let mut raw = buffer_pool.take(0);
@@ -399,12 +469,12 @@ fn run(
             }
             Ok(Err(error)) => {
                 if matches!(capture.encoder, Some(CaptureEncoder::Dma(_))) {
-                    warn!("RKMPP DMA encode failed; disabling DMA for this pipeline and using copy encoder: {}", error);
+                    warn!("{} DMA encode failed; disabling DMA for this pipeline and using copy encoder: {}", kind.name(), error);
                     capture.fallback(&config)?;
                     allow_dma = false;
                     pipeline.keyframe_requested.store(true, Ordering::Release);
                 } else if errors.should_log("copy_encode") {
-                    error!("RKMPP copy encode failed: {}", error);
+                    error!("Copy encode failed: {}", error);
                 }
             }
             Err(CaptureReadError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -414,7 +484,8 @@ fn run(
                 if error.kind() == std::io::ErrorKind::InvalidData && allow_dma =>
             {
                 warn!(
-                    "Unsupported RKMPP DMA frame layout, using copy encoder: {}",
+                    "Unsupported {} DMA frame layout, using copy encoder: {}",
+                    kind.name(),
                     error
                 );
                 capture.fallback(&config)?;
@@ -431,7 +502,7 @@ fn run(
                         break;
                     }
                     if errors.should_log("capture") {
-                        warn!("RKMPP DMA capture recovery: {}", io);
+                        warn!("DMA capture recovery: {}", io);
                     }
                     status = capture_recovery_status(config.control_mode, io);
                 }

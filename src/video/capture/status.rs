@@ -2,17 +2,11 @@
 
 use std::io;
 
-#[cfg(any(
-    test,
-    all(target_os = "linux", feature = "rkmpp")
-))]
+#[cfg(any(test, target_os = "linux"))]
 use crate::video::device::VideoControlMode;
 use crate::video::signal::SignalStatus;
 
-#[cfg(any(
-    test,
-    all(target_os = "linux", feature = "rkmpp")
-))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn capture_recovery_status(
     control_mode: VideoControlMode,
     error: &io::Error,
