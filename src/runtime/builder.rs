@@ -310,6 +310,9 @@ async fn build_streamer(
     );
     let streamer = Streamer::new();
     streamer.set_event_bus(events.clone()).await;
+    streamer
+        .mjpeg_handler()
+        .set_jpeg_quality(config.video.quality.clamp(1, 100) as u8);
     if let Some(device_path) = config.video.device.as_ref() {
         if let Err(error) = streamer
             .apply_video_config(device_path, format, resolution, config.video.fps)

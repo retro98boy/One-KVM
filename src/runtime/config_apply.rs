@@ -65,6 +65,11 @@ pub(crate) async fn apply_video_config(state: &AppState, new_config: &VideoConfi
         .await
         .map_err(|e| AppError::VideoError(format!("Failed to apply video config: {}", e)))?;
 
+    state
+        .stream_manager
+        .mjpeg_handler()
+        .set_jpeg_quality(new_config.quality.clamp(1, 100) as u8);
+
     state.stream_manager.resume_capture_if_requested().await;
     tracing::info!("Video config applied successfully");
     Ok(())
