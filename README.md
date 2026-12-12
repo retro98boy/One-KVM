@@ -45,6 +45,19 @@ otherwise One-KVM uses the existing copy path. Set `ONE_KVM_V4L2_DMABUF=0`
 to disable this path. Encoded packets and snapshots
 can still be copied.
 
+The V4L2 DMA-BUF H.264 path uses the frame interval negotiated with the
+encoder, dropping excess capture frames before encoding when necessary.
+If the encoder cannot report an interval, One-KVM uses the configured video
+frame rate. The debug switch `ONE_KVM_H264_MAX_FPS=30` applies an additional
+H.264 limit, including on the copy path; it is unset by default. It does not
+change the capture rate or limit MJPEG. The FFmpeg V4L2 copy path does not
+currently read the encoder's negotiated interval, so it needs an explicit
+limit if the source exceeds the encoder's supported frame rate. Both switches
+are read once per process.
+
+- `ONE_KVM_H264_MAX_FPS`: unset by default; set an integer from `1` to `120` to limit H.264 encoding. Read once per process.
+- `ONE_KVM_RKMPP_DMABUF`: enabled by default for eligible raw capture with the `rkmpp` feature; `0` disables it. Evaluated when selecting a DMA pipeline; MJPEG input additionally requires `ONE_KVM_RKMPP_MJPEG_DMABUF=1`.
+
 ## Installation
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases).

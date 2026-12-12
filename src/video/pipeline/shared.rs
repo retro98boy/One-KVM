@@ -36,6 +36,7 @@ use super::encoder_state::prepare_meson_dma;
 use super::encoder_state::{
     build_encoder_state, should_parallel_decode_mjpeg, EncodedFrame, EncoderThreadState,
 };
+use super::fps_limit::{h264_fps_limit_from_env, FrameRateLimiter};
 use super::frame_mailbox::{FrameMailbox, PipelineFrame, PublishResult};
 use super::mjpeg_admission::{MjpegAdmissionPolicy, MjpegAdmissionStage, MjpegDropReason};
 
@@ -398,6 +399,12 @@ impl SharedVideoPipelineConfig {
         }
     }
 
+    fn limit_encoder_fps(&mut self, limit: Option<u32>) {
+        if let Some(limit) = limit {
+            self.fps = self.fps.min(limit);
+        }
+    }
+
     /// Get effective bitrate in kbps
     pub fn bitrate_kbps(&self) -> u32 {
         self.bitrate_preset.bitrate_kbps()
@@ -510,6 +517,7 @@ struct CachedH26xParameterSets {
 /// Universal shared video pipeline
 pub struct SharedVideoPipeline {
     capture_keep_alive: crate::video::capture_keep_alive::CaptureKeepAlive,
+    h264_max_fps: Option<u32>,
     pub(crate) snapshot_slot: crate::video::snapshot::SnapshotSlot,
     config: RwLock<SharedVideoPipelineConfig>,
     subscriber_queue_depth: usize,
@@ -569,6 +577,14 @@ impl SharedVideoPipeline {
         config: SharedVideoPipelineConfig,
         capture_keep_alive: crate::video::capture_keep_alive::CaptureKeepAlive,
     ) -> Result<Arc<Self>> {
+        let h264_max_fps = if config.output_codec == VideoEncoderType::H264 {
+            h264_fps_limit_from_env()?
+        } else {
+            None
+        };
+        if let Some(fps) = h264_max_fps {
+            info!("H.264 encoding limited to {fps} fps");
+        }
         info!(
             "Creating shared video pipeline: {} {}x{} @ {} (input: {})",
             config.output_codec,
@@ -602,6 +618,7 @@ impl SharedVideoPipeline {
             });
         let pipeline = Arc::new(Self {
             capture_keep_alive,
+            h264_max_fps,
             snapshot_slot: Default::default(),
             config: RwLock::new(config),
             subscriber_queue_depth,
@@ -1153,6 +1170,10 @@ impl SharedVideoPipeline {
             }
             Err(e) => return Err(e),
         };
+        // Capture and encoding can run at different rates.  Keep requesting
+        // the input rate when opening or reopening the capture device.
+        let capture_fps = config.fps;
+        config.limit_encoder_fps(self.h264_max_fps);
 
         #[cfg(all(target_os = "linux", feature = "rkmpp"))]
         if dmabuf::eligible(&config) {
@@ -1165,6 +1186,7 @@ impl SharedVideoPipeline {
                                 Some((stream, encoder)),
                                 dmabuf::DmaKind::Rkmpp,
                                 config,
+                                capture_fps,
                                 device_path,
                                 buffer_count,
                                 BridgeContext::from_parts(
@@ -1186,7 +1208,7 @@ impl SharedVideoPipeline {
         #[cfg(target_os = "linux")]
         if dmabuf::eligible_v4l2(&config) {
             let prepared = if let Some(mut stream) = preopened.take() {
-                match dmabuf::prepare_v4l2(&mut stream, &config) {
+                match dmabuf::prepare_v4l2(&mut stream, &mut config) {
                     Ok(encoder) => Some((stream, encoder)),
                     Err(error) => {
                         // Preparation can stop/reallocate capture. Drop it so
@@ -1202,6 +1224,7 @@ impl SharedVideoPipeline {
                     None,
                     dmabuf::DmaKind::V4l2,
                     config,
+                    capture_fps,
                     device_path,
                     buffer_count,
                     BridgeContext::from_parts(
@@ -1216,6 +1239,7 @@ impl SharedVideoPipeline {
                     Some(prepared),
                     dmabuf::DmaKind::V4l2,
                     config,
+                    capture_fps,
                     device_path,
                     buffer_count,
                     BridgeContext::from_parts(
@@ -1316,6 +1340,9 @@ impl SharedVideoPipeline {
             let pipeline = pipeline.clone();
             let frame_mailbox = frame_mailbox.clone();
             let encoder_worker = spawn_video_worker("video-encoder", move || {
+                let mut frame_limiter = FrameRateLimiter::new(
+                    (encoder_state.codec == VideoEncoderType::H264).then_some(encoder_state.fps),
+                );
                 let mut input_frame_count: u64 = 0;
                 let mut encoded_frame_count: u64 = 0;
                 let mut last_fps_time = Instant::now();
@@ -1345,6 +1372,10 @@ impl SharedVideoPipeline {
                         if let Err(e) = pipeline.apply_cmd(&mut encoder_state, cmd) {
                             error!("Failed to apply pipeline command: {}", e);
                         }
+                    }
+
+                    if !frame_limiter.allow(Instant::now()) {
+                        continue;
                     }
 
                     input_frame_count = input_frame_count.wrapping_add(1);
@@ -1436,7 +1467,7 @@ impl SharedVideoPipeline {
                 let mut initial_geometry: Option<(Resolution, PixelFormat)> = None;
                 let mut resolution = config.resolution;
                 let mut pixel_format = config.input_format;
-                let mut active_fps = config.fps;
+                let mut active_fps = capture_fps;
                 let mut stride: u32 = 0;
                 let mut mjpeg_decode_senders = parallel_mjpeg_decode
                     .then(|| {
@@ -1463,7 +1494,7 @@ impl SharedVideoPipeline {
                     active_fps = s
                         .source_fps()
                         .map(|fps| fps.round().clamp(1.0, 120.0) as u32)
-                        .unwrap_or(config.fps);
+                        .unwrap_or(capture_fps);
                     stride = s.stride();
                     initial_geometry = Some((resolution, pixel_format));
                     stream = Some(s);
@@ -1472,6 +1503,7 @@ impl SharedVideoPipeline {
                 fn open_or_retry(
                     device_path: &std::path::Path,
                     config: &SharedVideoPipelineConfig,
+                    capture_fps: u32,
                     buffer_count: u32,
                     bridge_ctx: BridgeContext,
                 ) -> CaptureOpenResult {
@@ -1479,7 +1511,7 @@ impl SharedVideoPipeline {
                         device_path,
                         config.resolution,
                         config.input_format,
-                        config.fps,
+                        capture_fps,
                         buffer_count.max(1),
                         Duration::from_secs(2),
                         bridge_ctx,
@@ -1538,8 +1570,13 @@ impl SharedVideoPipeline {
 
                     // ── No usable stream?  Try to (re)open, back off on failure. ──
                     if stream.is_none() {
-                        match open_or_retry(&device_path, &config, buffer_count, bridge_ctx.clone())
-                        {
+                        match open_or_retry(
+                            &device_path,
+                            &config,
+                            capture_fps,
+                            buffer_count,
+                            bridge_ctx.clone(),
+                        ) {
                             CaptureOpenResult::Opened(new_stream) => {
                                 let new_res = new_stream.resolution();
                                 let new_fmt = new_stream.format();
@@ -1547,7 +1584,7 @@ impl SharedVideoPipeline {
                                 let new_fps = new_stream
                                     .source_fps()
                                     .map(|fps| fps.round().clamp(1.0, 120.0) as u32)
-                                    .unwrap_or(config.fps);
+                                    .unwrap_or(capture_fps);
 
                                 // Pre-probe was skipped (no signal at pipeline start) but the
                                 // encoder was sized to saved settings — if DV timings now

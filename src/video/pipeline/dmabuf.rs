@@ -22,6 +22,10 @@ impl DmaKind {
             Self::Rkmpp => "RKMPP",
         }
     }
+
+    fn limit_h264_frames(self, codec: VideoEncoderType, explicit_limit: Option<u32>) -> bool {
+        codec == VideoEncoderType::H264 && (matches!(self, Self::V4l2) || explicit_limit.is_some())
+    }
 }
 
 pub(super) enum DmaEncoder {
@@ -31,6 +35,14 @@ pub(super) enum DmaEncoder {
 }
 
 impl DmaEncoder {
+    fn frame_interval(&self) -> Option<Duration> {
+        match self {
+            Self::V4l2(encoder) => Some(encoder.frame_interval()),
+            #[cfg(feature = "rkmpp")]
+            Self::Rkmpp(_) => None,
+        }
+    }
+
     fn reconfigure(&mut self, bitrate: u32, gop: u32) -> std::result::Result<(), String> {
         match self {
             Self::V4l2(encoder) => encoder.reconfigure(bitrate, gop),
@@ -59,10 +71,11 @@ pub(super) fn eligible_v4l2(config: &SharedVideoPipelineConfig) -> bool {
 
 pub(super) fn prepare_v4l2(
     stream: &mut CaptureStream,
-    config: &SharedVideoPipelineConfig,
+    config: &mut SharedVideoPipelineConfig,
 ) -> Result<DmaEncoder> {
-    V4l2DmaEncoder::new(stream, config.fps, config.bitrate_kbps(), config.gop_size())
-        .map(DmaEncoder::V4l2)
+    let encoder = V4l2DmaEncoder::new(stream, config.fps, config.bitrate_preset)?;
+    config.fps = encoder.fps();
+    Ok(DmaEncoder::V4l2(encoder))
 }
 
 #[cfg(feature = "rkmpp")]
@@ -160,6 +173,7 @@ pub(super) fn start(
     initial: Option<(CaptureStream, DmaEncoder)>,
     kind: DmaKind,
     config: SharedVideoPipelineConfig,
+    capture_fps: u32,
     device: std::path::PathBuf,
     buffer_count: u32,
     bridge: BridgeContext,
@@ -183,6 +197,7 @@ pub(super) fn start(
                 active,
                 kind,
                 config,
+                capture_fps,
                 device,
                 buffer_count,
                 bridge,
@@ -207,6 +222,7 @@ fn run(
     initial: Option<ActiveCapture>,
     kind: DmaKind,
     mut config: SharedVideoPipelineConfig,
+    mut capture_fps: u32,
     device: std::path::PathBuf,
     buffer_count: u32,
     bridge: BridgeContext,
@@ -220,6 +236,17 @@ fn run(
     let buffer_pool = Arc::new(FrameBufferPool::new(2)); // allocated only on fallback
     let mut fps_frames = 0u32;
     let mut fps_start = Instant::now();
+    let initial_interval = active
+        .as_ref()
+        .and_then(|capture| match capture.encoder.as_ref() {
+            Some(CaptureEncoder::Dma(encoder)) => encoder.frame_interval(),
+            _ => None,
+        });
+    let mut frame_limiter = FrameRateLimiter::with_interval(
+        kind.limit_h264_frames(config.output_codec, pipeline.h264_max_fps)
+            .then_some(config.fps),
+        initial_interval,
+    );
     let errors = LogThrottler::with_secs(5);
 
     while pipeline.running_flag.load(Ordering::Acquire) {
@@ -269,7 +296,7 @@ fn run(
                 &device,
                 config.resolution,
                 config.input_format,
-                config.fps,
+                capture_fps,
                 buffer_count.max(2),
                 Duration::from_secs(2),
                 bridge.clone(),
@@ -284,13 +311,19 @@ fn run(
                             Some((stream.resolution(), stream.format()));
                         break;
                     }
-                    config.align_source_fps(stream.source_fps());
-                    // Update only timing: a concurrently queued bitrate command
-                    // must retain the user's latest preset in the shared config.
-                    pipeline.config.blocking_write().fps = config.fps;
+                    if config.control_mode == VideoControlMode::SourceFollowing {
+                        if let Some(fps) = stream.source_fps() {
+                            capture_fps = fps
+                                .round()
+                                .clamp(1.0, f64::from(crate::video::MAX_VIDEO_FPS))
+                                as u32;
+                        }
+                    }
+                    config.fps = capture_fps;
+                    config.limit_encoder_fps(pipeline.h264_max_fps);
                     let prepared = if allow_dma {
                         match kind {
-                            DmaKind::V4l2 => Some(prepare_v4l2(&mut stream, &config)),
+                            DmaKind::V4l2 => Some(prepare_v4l2(&mut stream, &mut config)),
                             #[cfg(feature = "rkmpp")]
                             DmaKind::Rkmpp if stream.supports_rkmpp_dmabuf() => {
                                 Some(prepare(&stream, &config))
@@ -317,6 +350,17 @@ fn run(
                         }
                         None => CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?)),
                     };
+                    let negotiated = match &encoder {
+                        CaptureEncoder::Dma(encoder) => encoder.frame_interval(),
+                        CaptureEncoder::Copy(_) => None,
+                    };
+                    frame_limiter = FrameRateLimiter::with_interval(
+                        kind.limit_h264_frames(config.output_codec, pipeline.h264_max_fps)
+                            .then_some(config.fps),
+                        negotiated,
+                    );
+                    // Publish the source rate without replacing concurrent bitrate changes.
+                    pipeline.config.blocking_write().fps = capture_fps;
                     active = Some(ActiveCapture {
                         encoder: Some(encoder),
                         stream,
@@ -382,6 +426,9 @@ fn run(
                     let result = match encoder {
                         DmaEncoder::V4l2(encoder) => {
                             capture.stream.with_next_v4l2_dmabuf(|index, bytes_used| {
+                                if !frame_limiter.allow(Instant::now()) {
+                                    return Ok(None);
+                                }
                                 let pts = pipeline.pts_ms();
                                 let keyframe =
                                     pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
@@ -395,6 +442,9 @@ fn run(
                             capture
                                 .stream
                                 .with_next_dmabuf(|index, bytes_used, fresh_fd| {
+                                    if !frame_limiter.allow(Instant::now()) {
+                                        return Ok(None);
+                                    }
                                     let pts = pipeline.pts_ms();
                                     let keyframe =
                                         pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
@@ -428,9 +478,9 @@ fn run(
                                     pts_ms: pts,
                                     is_keyframe,
                                     sequence: pipeline.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-                                    duration: Duration::from_micros(
-                                        1_000_000 / config.fps.max(1) as u64,
-                                    ),
+                                    duration: frame_limiter.interval().unwrap_or_else(|| {
+                                        Duration::from_secs(1) / config.fps.max(1)
+                                    }),
                                     codec: config.output_codec,
                                 }]
                             })
@@ -440,6 +490,10 @@ fn run(
                 CaptureEncoder::Copy(encoder) => {
                     let mut raw = buffer_pool.take(0);
                     capture.stream.next_into(&mut raw).map(|meta| {
+                        if !frame_limiter.allow(Instant::now()) {
+                            buffer_pool.put(raw);
+                            return Ok(Vec::new());
+                        }
                         let frame = VideoFrame::from_pooled(
                             Arc::new(FrameBuffer::new(raw, Some(buffer_pool.clone()))),
                             config.resolution,
@@ -459,7 +513,7 @@ fn run(
                 pipeline.notify_state(PipelineStateNotification::streaming(
                     config.resolution,
                     config.input_format,
-                    config.fps,
+                    capture_fps,
                 ));
                 fps_frames += frames.len() as u32;
                 pipeline.broadcast_encoded_batch(
@@ -531,4 +585,24 @@ fn run(
     // Explicitly release in the worker before Completion publishes stopped.
     drop(active);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v4l2_h264_uses_the_negotiated_frame_rate() {
+        assert!(DmaKind::V4l2.limit_h264_frames(VideoEncoderType::H264, None));
+        assert!(DmaKind::V4l2.limit_h264_frames(VideoEncoderType::H264, Some(30)));
+        assert!(!DmaKind::V4l2.limit_h264_frames(VideoEncoderType::H265, Some(30)));
+    }
+
+    #[cfg(feature = "rkmpp")]
+    #[test]
+    fn rkmpp_h264_is_limited_only_when_explicitly_requested() {
+        assert!(!DmaKind::Rkmpp.limit_h264_frames(VideoEncoderType::H264, None));
+        assert!(DmaKind::Rkmpp.limit_h264_frames(VideoEncoderType::H264, Some(30)));
+        assert!(!DmaKind::Rkmpp.limit_h264_frames(VideoEncoderType::H265, Some(30)));
+    }
 }

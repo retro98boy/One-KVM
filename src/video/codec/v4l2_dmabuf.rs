@@ -15,6 +15,7 @@ use v4l2r::{Format, PlaneLayout, QueueType};
 
 use super::mjpeg_v4l2::{buffer_timestamp_us, dequeue_buffer};
 use super::v4l2_common::{open_device, set_control, video_devices};
+use crate::config::BitratePreset;
 use crate::error::{AppError, Result};
 use crate::video::capture::CaptureStream;
 
@@ -58,6 +59,37 @@ fn set_output_colorimetry(
     Ok(())
 }
 
+fn negotiated_interval(parm: &bindings::v4l2_streamparm) -> Option<Duration> {
+    if parm.type_ != QueueType::VideoOutput as u32
+        && parm.type_ != QueueType::VideoOutputMplane as u32
+    {
+        return None;
+    }
+    // SAFETY: S_PARM returned an OUTPUT queue and initialized its output member.
+    let output = unsafe { parm.parm.output };
+    let interval = output.timeperframe;
+    if output.capability & bindings::V4L2_CAP_TIMEPERFRAME == 0
+        || interval.numerator == 0
+        || interval.denominator == 0
+    {
+        return None;
+    }
+    let nanos =
+        (u64::from(interval.numerator) * 1_000_000_000).div_ceil(u64::from(interval.denominator));
+    Some(Duration::from_nanos(nanos))
+}
+
+fn target_interval(fps: u32, negotiated: Option<Duration>) -> Duration {
+    let requested = Duration::from_secs(1) / fps.max(1);
+    negotiated.map_or(requested, |interval| requested.max(interval))
+}
+
+fn interval_fps(interval: Duration) -> u32 {
+    (1.0 / interval.as_secs_f64())
+        .round()
+        .clamp(1.0, f64::from(crate::video::MAX_VIDEO_FPS)) as u32
+}
+
 pub(crate) struct V4l2DmaEncoder {
     fd: Option<File>,
     input: QueueType,
@@ -65,6 +97,7 @@ pub(crate) struct V4l2DmaEncoder {
     output_buffers: Vec<PlaneMapping>,
     capture_buffers: Vec<(OwnedFd, usize)>,
     input_size: usize,
+    frame_interval: Duration,
     input_streaming: bool,
     output_streaming: bool,
 }
@@ -90,8 +123,7 @@ impl V4l2DmaEncoder {
     pub(crate) fn new(
         stream: &mut CaptureStream,
         fps: u32,
-        bitrate_kbps: u32,
-        gop: u32,
+        bitrate: BitratePreset,
     ) -> Result<Self> {
         let devices = video_devices().map_err(dma_error)?;
         let mut last_error = dma_error("no compatible V4L2 H.264 encoder found");
@@ -123,8 +155,8 @@ impl V4l2DmaEncoder {
             {
                 continue;
             }
-            match Self::open(&mut fd, input, output, stream, fps, bitrate_kbps, gop) {
-                Ok((input_size, output_buffers, input_slots)) => {
+            match Self::open(&mut fd, input, output, stream, fps, bitrate) {
+                Ok((input_size, output_buffers, input_slots, frame_interval)) => {
                     // Once capture reallocation begins a failure requires the
                     // caller to drop and reopen the capture stream for fallback.
                     let capture_buffers = stream.export_v4l2_dmabufs(input_size)?;
@@ -144,6 +176,7 @@ impl V4l2DmaEncoder {
                         output_buffers,
                         capture_buffers,
                         input_size,
+                        frame_interval,
                         input_streaming: false,
                         output_streaming: false,
                     });
@@ -163,9 +196,8 @@ impl V4l2DmaEncoder {
         output: QueueType,
         stream: &CaptureStream,
         fps: u32,
-        bitrate_kbps: u32,
-        gop: u32,
-    ) -> Result<(usize, Vec<PlaneMapping>, usize)> {
+        bitrate: BitratePreset,
+    ) -> Result<(usize, Vec<PlaneMapping>, usize, Duration)> {
         let resolution = stream.resolution();
         let raw = Format {
             width: resolution.width,
@@ -217,19 +249,41 @@ impl V4l2DmaEncoder {
             numerator: 1,
             denominator: fps.max(1),
         };
-        if let Err(error) = ioctl::s_parm::<_, bindings::v4l2_streamparm>(fd, parm) {
-            tracing::debug!("V4L2 encoder frame rate control unavailable: {error}");
+        let driver_interval = match ioctl::s_parm::<_, bindings::v4l2_streamparm>(fd, parm) {
+            Ok(parm) => match negotiated_interval(&parm) {
+                Some(interval) => Some(interval),
+                None => {
+                    tracing::warn!("V4L2 encoder did not report a valid frame interval; using requested {fps} fps");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::warn!("V4L2 encoder frame rate negotiation unavailable ({error}); using requested {fps} fps");
+                None
+            }
+        };
+        let frame_interval = target_interval(fps, driver_interval);
+        let target_fps = interval_fps(frame_interval);
+        tracing::info!(
+            "V4L2 encoder frame rate: requested {fps} fps, negotiated {:?}, target {target_fps} fps",
+            driver_interval
+        );
+        if driver_interval.is_some_and(|interval| interval < frame_interval) {
+            tracing::warn!("V4L2 encoder negotiated a faster rate than requested; actual timestamps may differ from its nominal rate");
         }
         Self::set_optional_control(fd, bindings::V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
         Self::set_optional_control(
             fd,
             bindings::V4L2_CID_MPEG_VIDEO_BITRATE,
-            bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+            bitrate
+                .bitrate_kbps()
+                .saturating_mul(1000)
+                .min(i32::MAX as u32) as i32,
         );
         Self::set_optional_control(
             fd,
             bindings::V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-            gop.max(1).min(i32::MAX as u32) as i32,
+            bitrate.gop_size(target_fps).max(1).min(i32::MAX as u32) as i32,
         );
         Self::set_optional_control(fd, bindings::V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
         Self::set_optional_control(
@@ -276,7 +330,20 @@ impl V4l2DmaEncoder {
             output_buffers
                 .push(ioctl::mmap(fd, plane.mem_offset, plane.length).map_err(dma_error)?);
         }
-        Ok((negotiated.plane_fmt[0].sizeimage as usize, output_buffers, slots))
+        Ok((
+            negotiated.plane_fmt[0].sizeimage as usize,
+            output_buffers,
+            slots,
+            frame_interval,
+        ))
+    }
+
+    pub(crate) fn frame_interval(&self) -> Duration {
+        self.frame_interval
+    }
+
+    pub(crate) fn fps(&self) -> u32 {
+        interval_fps(self.frame_interval)
     }
 
     fn set_optional_control(fd: &File, id: u32, value: i32) {
@@ -427,5 +494,30 @@ impl V4l2DmaEncoder {
 impl Drop for V4l2DmaEncoder {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_negotiated_queue_and_fractional_interval() {
+        // SAFETY: zero is a valid initial representation of this V4L2 structure.
+        let mut parm: bindings::v4l2_streamparm = unsafe { std::mem::zeroed() };
+        parm.type_ = QueueType::VideoOutput as u32;
+        parm.parm.output.capability = bindings::V4L2_CAP_TIMEPERFRAME;
+        parm.parm.output.timeperframe = bindings::v4l2_fract {
+            numerator: 1001,
+            denominator: 30000,
+        };
+        assert_eq!(
+            negotiated_interval(&parm),
+            Some(Duration::from_nanos(33_366_667))
+        );
+        parm.parm.output.timeperframe.denominator = 0;
+        assert_eq!(negotiated_interval(&parm), None);
+        parm.type_ = QueueType::VideoCapture as u32;
+        assert_eq!(negotiated_interval(&parm), None);
     }
 }

@@ -2,6 +2,7 @@
 
 mod delivery;
 mod encoder_state;
+mod fps_limit;
 mod frame_mailbox;
 mod mjpeg_admission;
 mod shared;

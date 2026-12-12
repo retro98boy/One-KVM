@@ -44,6 +44,16 @@ DMA-BUF 导出和导入，并且图像布局一致；不满足条件时会回退
 设置 `ONE_KVM_V4L2_DMABUF=0` 可关闭该路径。编码后的数据
 和截图仍可能被复制。
 
+V4L2 DMA-BUF H.264 路径会使用与编码器协商的帧间隔，必要时在编码前丢弃多余的
+采集帧。如果编码器无法返回帧间隔，则使用配置的视频帧率。调试开关
+`ONE_KVM_H264_MAX_FPS=30` 可对 H.264 再施加限制，复制路径也会应用该限制；
+默认不设置。此限制不改变采集帧率，也不影响 MJPEG。FFmpeg V4L2 复制路径目前不会
+读取编码器协商的帧间隔：采集源帧率超过编码器支持的帧率时，需要显式设置上限。
+两个开关在每个进程中只读取一次。
+
+- `ONE_KVM_H264_MAX_FPS`：默认不设置；可设为 `1` 到 `120` 的整数以限制 H.264 编码帧率，每个进程读取一次。
+- `ONE_KVM_RKMPP_DMABUF`：启用 `rkmpp` feature 时，符合条件的原始帧默认启用；`0` 禁用。选择 DMA 路径时读取，MJPEG 输入还需设置 `ONE_KVM_RKMPP_MJPEG_DMABUF=1`。
+
 ## 安装使用
 
 预编译文件在 [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases)。
