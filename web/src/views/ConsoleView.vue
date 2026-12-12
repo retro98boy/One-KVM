@@ -1001,7 +1001,7 @@ function handleVideoError() {
     return
   }
 
-  if (streamSignalState.value !== 'ok') {
+  if (streamSignalState.value !== 'ok' || streamSignalReason.value === 'mjpeg_encoder_failed') {
     if (retryTimeoutId !== null) {
       clearTimeout(retryTimeoutId)
       retryTimeoutId = null
@@ -1320,7 +1320,15 @@ function handleStreamStateChanged(data: StreamStateChangedEventData) {
 
   if (state === 'error') {
     videoError.value = true
-    if (reason === 'mjpeg_hardware_unavailable' || reason === 'mjpeg_hardware_failed') {
+    if (reason === 'mjpeg_encoder_failed') {
+      if (retryTimeoutId !== null) {
+        clearTimeout(retryTimeoutId)
+        retryTimeoutId = null
+      }
+      videoLoading.value = false
+      videoRestarting.value = false
+      videoErrorMessage.value = t('console.mjpegEncoderFailed')
+    } else if (reason === 'mjpeg_hardware_unavailable' || reason === 'mjpeg_hardware_failed') {
       cancelWebRTCRecovery()
       videoRestarting.value = false
       videoLoading.value = false

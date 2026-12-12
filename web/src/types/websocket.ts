@@ -39,6 +39,7 @@ export type StreamSignalReason =
   | 'uvc_capture_stall'
   | 'mjpeg_hardware_unavailable'
   | 'mjpeg_hardware_failed'
+  | 'mjpeg_encoder_failed'
 
 export interface StreamStateChangedEventData {
   kind?: StreamKind

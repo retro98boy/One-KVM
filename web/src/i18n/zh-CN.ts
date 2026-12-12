@@ -484,6 +484,7 @@ export default {
     connectionFailedDesc: '无法连接到视频流，请刷新网页或检查设备状态',
     videoRestarting: '视频流正在重启',
     streamError: '视频流错误',
+    mjpegEncoderFailed: 'JPEG 编码失败。请检查编码设备和输入格式，然后切换编码器或重启视频流。',
     mjpegHardwareUnavailable: '当前设备没有可用的 MJPEG 硬件解码器。',
     mjpegHardwareFailed: 'MJPEG 硬件解码失败，请检查设备和输入格式。',
     // 四档视频状态（对应后端 StreamStateChanged：streaming / no_signal /
@@ -913,7 +914,7 @@ export default {
     frameRate: '帧率',
     encoderBackend: '视频编码器',
     videoCodecs: '视频编解码',
-    videoCodecsDesc: '配置 WebRTC 视频编码器和 MJPEG 采集解码方式',
+    videoCodecsDesc: '配置视频编码器和 MJPEG 采集解码方式',
     mjpegDecoder: 'MJPEG 解码',
     mjpegDecoderDesc: '默认使用软解。硬解需要设备和驱动支持，无法解码时将显示错误。',
     backend: '后端',

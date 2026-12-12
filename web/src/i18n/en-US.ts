@@ -484,6 +484,7 @@ export default {
     connectionFailedDesc: 'Unable to connect to video stream, please refresh page or check device status',
     videoRestarting: 'Video stream is restarting',
     streamError: 'Stream error',
+    mjpegEncoderFailed: 'JPEG encoding failed. Check the encoder and input format, then change the encoder or restart the stream.',
     mjpegHardwareUnavailable: 'This device has no available MJPEG hardware decoder.',
     mjpegHardwareFailed: 'MJPEG hardware decoding failed. Check the device and input format.',
     // Four canonical video states (backend StreamStateChanged: streaming /
@@ -914,7 +915,7 @@ export default {
     frameRate: 'Frame Rate',
     encoderBackend: 'Video Encoder',
     videoCodecs: 'Video codecs',
-    videoCodecsDesc: 'Configure the WebRTC video encoder and MJPEG capture decoder',
+    videoCodecsDesc: 'Configure the video encoder and MJPEG capture decoder',
     mjpegDecoder: 'MJPEG decoder',
     mjpegDecoderDesc: 'Software decoding is the default. Hardware decoding requires device and driver support. If it fails, the stream displays an error.',
     backend: 'Backend',
