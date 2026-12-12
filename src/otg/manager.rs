@@ -8,13 +8,21 @@ use super::configfs::{
     DEFAULT_USB_VENDOR_ID, USB_BCD_USB,
 };
 use super::function::GadgetFunction;
-use super::hid::HidFunction;
+use super::hid::{CreatedHidNode, HidFunction};
 use super::msd::{MsdFunction, MsdInquiryStrings};
 use super::network::NetworkFunction;
 use crate::config::{OtgNetworkConfig, OtgNetworkDriverMode};
 use crate::error::{AppError, Result};
 
 const REBIND_DELAY_MS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HidSlotKind {
+    Keyboard,
+    MouseRelative,
+    MouseAbsolute,
+    ConsumerControl,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GadgetDescriptor {
@@ -49,6 +57,8 @@ pub struct OtgGadgetManager {
     network_instance: u8,
     uac_instance: u8,
     functions: Vec<Box<dyn GadgetFunction>>,
+    hid_slots: Vec<(HidSlotKind, String)>,
+    created_hid_nodes: Vec<CreatedHidNode>,
     bound_udc: Option<String>,
     created_by_us: bool,
 }
@@ -76,6 +86,8 @@ impl OtgGadgetManager {
             network_instance: 0,
             uac_instance: 0,
             functions: Vec::with_capacity(4),
+            hid_slots: Vec::with_capacity(4),
+            created_hid_nodes: Vec::with_capacity(4),
             bound_udc: None,
             created_by_us: false,
         }
@@ -104,34 +116,77 @@ impl OtgGadgetManager {
 
     pub fn add_keyboard(&mut self, keyboard_leds: bool) -> Result<PathBuf> {
         let func = HidFunction::keyboard(self.hid_instance, keyboard_leds);
+        let func_name = func.name().to_string();
         let device_path = func.device_path();
         self.add_function(Box::new(func))?;
+        self.hid_slots.push((HidSlotKind::Keyboard, func_name));
         self.hid_instance += 1;
         Ok(device_path)
     }
 
     pub fn add_mouse_relative(&mut self) -> Result<PathBuf> {
         let func = HidFunction::mouse_relative(self.hid_instance);
+        let func_name = func.name().to_string();
         let device_path = func.device_path();
         self.add_function(Box::new(func))?;
+        self.hid_slots.push((HidSlotKind::MouseRelative, func_name));
         self.hid_instance += 1;
         Ok(device_path)
     }
 
     pub fn add_mouse_absolute(&mut self) -> Result<PathBuf> {
         let func = HidFunction::mouse_absolute(self.hid_instance);
+        let func_name = func.name().to_string();
         let device_path = func.device_path();
         self.add_function(Box::new(func))?;
+        self.hid_slots.push((HidSlotKind::MouseAbsolute, func_name));
         self.hid_instance += 1;
         Ok(device_path)
     }
 
     pub fn add_consumer_control(&mut self) -> Result<PathBuf> {
         let func = HidFunction::consumer_control(self.hid_instance);
+        let func_name = func.name().to_string();
         let device_path = func.device_path();
         self.add_function(Box::new(func))?;
+        self.hid_slots
+            .push((HidSlotKind::ConsumerControl, func_name));
         self.hid_instance += 1;
         Ok(device_path)
+    }
+
+    pub fn ensure_hid_device_nodes(&mut self) -> Result<()> {
+        for (_, func_name) in &self.hid_slots {
+            let func_path = self.gadget_path.join("functions").join(func_name);
+            let (dev_path, major, minor) = super::hid::resolve_hid_device_path(&func_path)?;
+            if let Some(node) = super::hid::ensure_hid_device_node(&dev_path, major, minor)? {
+                self.created_hid_nodes.push(node);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_hid_device_paths(
+        &self,
+        udc: Option<String>,
+        keyboard_leds_enabled: bool,
+    ) -> Result<super::service::HidDevicePaths> {
+        let mut paths = super::service::HidDevicePaths {
+            udc,
+            keyboard_leds_enabled,
+            ..Default::default()
+        };
+        for (kind, func_name) in &self.hid_slots {
+            let func_path = self.gadget_path.join("functions").join(func_name);
+            let (dev_path, _, _) = super::hid::resolve_hid_device_path(&func_path)?;
+            match kind {
+                HidSlotKind::Keyboard => paths.keyboard = Some(dev_path),
+                HidSlotKind::MouseRelative => paths.mouse_relative = Some(dev_path),
+                HidSlotKind::MouseAbsolute => paths.mouse_absolute = Some(dev_path),
+                HidSlotKind::ConsumerControl => paths.consumer = Some(dev_path),
+            }
+        }
+        Ok(paths)
     }
 
     pub fn add_msd(
@@ -256,8 +311,15 @@ impl OtgGadgetManager {
         Ok(())
     }
 
+    fn cleanup_created_hid_nodes(&mut self) {
+        for node in self.created_hid_nodes.drain(..) {
+            node.remove();
+        }
+    }
+
     pub fn cleanup(&mut self) -> Result<()> {
         if !self.gadget_exists() {
+            self.cleanup_created_hid_nodes();
             self.created_by_us = false;
             return Ok(());
         }
@@ -288,6 +350,8 @@ impl OtgGadgetManager {
                 errors.push(format!("cleanup {} failed: {error}", func.name()));
             }
         }
+
+        self.cleanup_created_hid_nodes();
 
         let gadget_strings = self.gadget_path.join("strings/0x409");
         if let Err(error) = remove_dir(&gadget_strings) {

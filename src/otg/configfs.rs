@@ -7,6 +7,7 @@ use crate::error::{AppError, Result};
 
 pub const CONFIGFS_PATH: &str = "/sys/kernel/config/usb_gadget";
 pub const DEFAULT_GADGET_NAME: &str = "one-kvm";
+const GADGET_NAME_ENV: &str = "ONE_KVM_OTG_GADGET_NAME";
 pub const DEFAULT_USB_VENDOR_ID: u16 = 0x1d6b;
 pub const DEFAULT_USB_PRODUCT_ID: u16 = 0x0104;
 pub const DEFAULT_USB_BCD_DEVICE: u16 = 0x0100;
@@ -18,6 +19,35 @@ pub fn is_configfs_available() -> bool {
 
 pub fn configfs_path() -> &'static Path {
     Path::new(CONFIGFS_PATH)
+}
+
+fn validate_gadget_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::Config(format!(
+            "Invalid OTG gadget name '{name}': must be 1..=63 ASCII alphanumeric, '-' or '_' characters"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_gadget_name_value(value: Option<&str>) -> Result<String> {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            validate_gadget_name(name)?;
+            Ok(name.to_string())
+        }
+        None => Ok(DEFAULT_GADGET_NAME.to_string()),
+    }
+}
+
+pub(super) fn resolved_gadget_name() -> Result<String> {
+    let raw = std::env::var(GADGET_NAME_ENV).ok();
+    resolve_gadget_name_value(raw.as_deref())
 }
 
 /// Loads `libcomposite` if needed; does not mount configfs.
