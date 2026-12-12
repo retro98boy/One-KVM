@@ -42,8 +42,9 @@ On Linux, V4L2 M2M H.264 can share single-memory-plane raw capture buffers
 with a compatible encoder via DMA-BUF, without copying raw frames on the CPU.
 Both drivers must support DMA-BUF export/import and agree on the image layout;
 otherwise One-KVM uses the existing copy path. Set `ONE_KVM_V4L2_DMABUF=0`
-to disable this path. Encoded packets and snapshots
-can still be copied.
+to disable this and the JPEG DMA-BUF path below. Both are enabled when it is
+unset or has any other value; the value is read once per process. Encoded packets
+and snapshots can still be copied.
 
 The V4L2 DMA-BUF H.264 path uses the frame interval negotiated with the
 encoder, dropping excess capture frames before encoding when necessary.
@@ -61,7 +62,11 @@ are read once per process.
 MJPEG mode can use a V4L2 M2M JPEG encoder for supported raw input formats.
 The existing encoder setting selects `Auto` (try V4L2, then software),
 `V4L2 M2M` (require V4L2), or `Software`. Encoded JPEG/MJPEG capture is
-passed through. While MJPEG is active, `/api/stream/status` reports
+passed through. When the capture and JPEG encoder drivers support DMA-BUF and
+compatible plane layouts, MJPEG shares the raw capture buffers with the
+encoder; otherwise it uses the existing copy path. On the DMA-BUF path, frames
+are encoded before duplicate JPEGs are suppressed, so a static image can still
+use the hardware encoder. While MJPEG is active, `/api/stream/status` reports
 the selected path as
 `mjpeg_encoder` (`v4l2m2m`, `software`, or `passthrough`). The `backend` field
 for MJPEG in `/api/stream/codecs` is the preferred detected capability, not

@@ -324,12 +324,33 @@ impl MjpegStreamHandler {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dma_preference(&self) -> JpegBackendKind {
+        JpegBackendKind::load(&self.jpeg_backend)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wants_dma_encoder(&self) -> bool {
+        self.dma_preference() != JpegBackendKind::Software
+            && crate::video::codec::v4l2_common::dmabuf_enabled()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dma_quality(&self) -> u32 {
+        self.jpeg_quality.load(Ordering::Relaxed) as u32
+    }
+
     pub fn update_frame(&self, frame: VideoFrame) {
         let _ = self.try_update_frame(frame);
     }
 
     pub(crate) fn try_update_frame(&self, frame: VideoFrame) -> Result<bool, String> {
         self.update_frame_with_backend(frame, JpegBackendKind::Passthrough)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn update_dma_frame(&self, frame: VideoFrame) -> Result<bool, String> {
+        self.update_frame_with_backend(frame, JpegBackendKind::V4l2)
     }
 
     fn update_frame_with_backend(
@@ -810,6 +831,11 @@ mod tests {
             .unwrap());
         assert_eq!(handler.active_encoder(), Some("software"));
         let jpeg = handler.current_frame().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(handler.update_dma_frame(jpeg.clone()).unwrap());
+            assert_eq!(handler.active_encoder(), Some("v4l2m2m"));
+        }
         assert!(handler.try_update_frame(jpeg).unwrap());
         assert_eq!(handler.active_encoder(), Some("passthrough"));
         let yuyv = VideoFrame::new(

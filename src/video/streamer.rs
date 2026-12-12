@@ -53,6 +53,14 @@ impl JpegEncoderRetry {
     }
 }
 
+enum DirectFrame {
+    Raw(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Snapshot(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Dma(Option<bytes::Bytes>),
+}
+
 /// Streamer configuration
 #[derive(Debug, Clone)]
 pub struct StreamerConfig {
@@ -865,6 +873,8 @@ impl Streamer {
         let mut no_signal_restart_count: u32 = 0;
         let mut jpeg_retry = JpegEncoderRetry::default();
         let mut no_consumers_since: Option<std::time::Instant> = None;
+        #[cfg(target_os = "linux")]
+        let mut allow_jpeg_dma = true;
 
         'session: loop {
             if self.direct_stop.load(Ordering::Relaxed) {
@@ -1044,6 +1054,29 @@ impl Streamer {
                 .unwrap_or(config.fps);
             let stride = stream.stride();
 
+            #[cfg(target_os = "linux")]
+            let mut jpeg_dma = if allow_jpeg_dma
+                && !pixel_format.is_compressed()
+                && self.mjpeg_handler.wants_dma_encoder()
+            {
+                match super::codec::v4l2_jpeg_dma::V4l2JpegDmaEncoder::new(
+                    &mut stream,
+                    self.mjpeg_handler.dma_quality(),
+                ) {
+                    Ok(encoder) => Some(encoder),
+                    Err(error) => {
+                        debug!("JPEG DMA unavailable; reopening capture for copy: {error}");
+                        allow_jpeg_dma = false;
+                        drop(stream);
+                        continue 'session;
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
+            let mut dma_preference = self.mjpeg_handler.dma_preference();
+
             if control_mode == VideoControlMode::SourceFollowing {
                 handle.block_on(async {
                     let mut current = self.config.write().await;
@@ -1101,9 +1134,69 @@ impl Streamer {
                     idle_since = None;
                 }
 
-                let mut owned = buffer_pool.take(MIN_CAPTURE_FRAME_SIZE);
-                let meta = match stream.next_into(&mut owned) {
-                    Ok(meta) => meta,
+                #[cfg(target_os = "linux")]
+                if self.mjpeg_handler.dma_preference() != dma_preference {
+                    dma_preference = self.mjpeg_handler.dma_preference();
+                    if !self.mjpeg_handler.wants_dma_encoder() {
+                        jpeg_dma.take();
+                    } else if jpeg_dma.is_none() && !pixel_format.is_compressed() {
+                        need_soft_restart = true;
+                        break 'capture;
+                    }
+                }
+
+                #[cfg(target_os = "linux")]
+                let capture_result = if let Some(dma) = jpeg_dma.as_mut() {
+                    if self.snapshot_slot.pending() {
+                        let mut raw = buffer_pool.take(MIN_CAPTURE_FRAME_SIZE);
+                        stream
+                            .next_into(&mut raw)
+                            .map(|meta| (meta, DirectFrame::Snapshot(raw)))
+                    } else {
+                        let quality = self.mjpeg_handler.dma_quality();
+                        match stream.with_next_dma_buffer(|index| {
+                            if mjpeg_clients == 0 {
+                                Ok(None)
+                            } else {
+                                dma.set_quality(quality)
+                                    .and_then(|()| dma.encode(index))
+                                    .map(|bytes| Some(bytes.into()))
+                            }
+                        }) {
+                            Ok((meta, Ok(bytes))) => Ok((meta, DirectFrame::Dma(bytes))),
+                            Ok((_, Err(error))) => {
+                                warn!("JPEG DMA failed; using the copy path: {error}");
+                                jpeg_dma.take();
+                                continue 'capture;
+                            }
+                            Err(CaptureReadError::Io(error))
+                                if error.kind() == std::io::ErrorKind::InvalidData =>
+                            {
+                                warn!(
+                                    "JPEG DMA capture layout changed; using the copy path: {error}"
+                                );
+                                jpeg_dma.take();
+                                continue 'capture;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                } else {
+                    let mut raw = buffer_pool.take(MIN_CAPTURE_FRAME_SIZE);
+                    stream
+                        .next_into(&mut raw)
+                        .map(|meta| (meta, DirectFrame::Raw(raw)))
+                };
+                #[cfg(not(target_os = "linux"))]
+                let capture_result = {
+                    let mut raw = buffer_pool.take(MIN_CAPTURE_FRAME_SIZE);
+                    stream
+                        .next_into(&mut raw)
+                        .map(|meta| (meta, DirectFrame::Raw(raw)))
+                };
+
+                let (meta, captured) = match capture_result {
+                    Ok(result) => result,
                     Err(CaptureReadError::SourceChanged) => {
                         info!("Capture SOURCE_CHANGE — soft-restart for DV re-probe");
                         let delay =
@@ -1227,15 +1320,6 @@ impl Streamer {
                     continue 'capture;
                 }
 
-                owned.truncate(frame_size);
-                let frame = VideoFrame::from_pooled(
-                    Arc::new(FrameBuffer::new(owned, Some(buffer_pool.clone()))),
-                    resolution,
-                    pixel_format,
-                    stride,
-                    meta.sequence,
-                );
-
                 if !signal_present {
                     signal_present = true;
                     no_signal_since = None;
@@ -1274,8 +1358,47 @@ impl Streamer {
                     });
                 }
 
-                self.snapshot_slot.publish(&frame);
-                match self.mjpeg_handler.try_update_frame(frame) {
+                let update_result = match captured {
+                    DirectFrame::Raw(mut owned) => {
+                        owned.truncate(frame_size);
+                        let frame = VideoFrame::from_pooled(
+                            Arc::new(FrameBuffer::new(owned, Some(buffer_pool.clone()))),
+                            resolution,
+                            pixel_format,
+                            stride,
+                            meta.sequence,
+                        );
+                        self.snapshot_slot.publish(&frame);
+                        self.mjpeg_handler.try_update_frame(frame)
+                    }
+                    #[cfg(target_os = "linux")]
+                    DirectFrame::Snapshot(mut owned) => {
+                        owned.truncate(frame_size);
+                        let frame = VideoFrame::from_pooled(
+                            Arc::new(FrameBuffer::new(owned, Some(buffer_pool.clone()))),
+                            resolution,
+                            pixel_format,
+                            stride,
+                            meta.sequence,
+                        );
+                        self.snapshot_slot.publish(&frame);
+                        Ok(false)
+                    }
+                    #[cfg(target_os = "linux")]
+                    DirectFrame::Dma(Some(bytes)) => {
+                        let frame = VideoFrame::new(
+                            bytes,
+                            resolution,
+                            PixelFormat::Mjpeg,
+                            0,
+                            meta.sequence,
+                        );
+                        self.mjpeg_handler.update_dma_frame(frame)
+                    }
+                    #[cfg(target_os = "linux")]
+                    DirectFrame::Dma(None) => Ok(false),
+                };
+                match update_result {
                     Err(error) => {
                         if jpeg_retry.failed() {
                             error!(
@@ -1309,6 +1432,8 @@ impl Streamer {
 
             // ── After inner loop ────────────────────────────────────────────────
             // The stream is dropped here, releasing the device FD.
+            #[cfg(target_os = "linux")]
+            drop(jpeg_dma);
             drop(stream);
 
             if self.direct_stop.load(Ordering::Relaxed) {
@@ -1320,6 +1445,10 @@ impl Streamer {
                 break 'session;
             }
 
+            #[cfg(target_os = "linux")]
+            {
+                allow_jpeg_dma = true;
+            }
             no_signal_restart_count = no_signal_restart_count.saturating_add(1);
             // Continue 'session: the single open path performs QUERY_DV_TIMINGS,
             // applies the source mode, and owns the retry delay.

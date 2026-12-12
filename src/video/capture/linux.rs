@@ -15,9 +15,9 @@ use v4l2r::bindings::{
     V4L2_DV_BT_656_1120,
 };
 use v4l2r::ioctl::{
-    self, Capabilities, Capability as V4l2rCapability, EventType, IntoErrno, MemoryConsistency,
-    PlaneMapping, QBufPlane, QBuffer, QueryBuffer, QueryDvTimingsError, SubscribeEventFlags,
-    V4l2Buffer,
+    self, Capabilities, Capability as V4l2rCapability, EventType, FormatFlags, FormatIterator,
+    IntoErrno, MemoryConsistency, PlaneMapping, QBufPlane, QBuffer, QueryBuffer,
+    QueryDvTimingsError, SubscribeEventFlags, V4l2Buffer,
 };
 use v4l2r::memory::{MemoryType, MmapHandle};
 use v4l2r::nix::errno::Errno;
@@ -433,31 +433,13 @@ impl CaptureStream {
         if self.format.is_compressed() {
             return None;
         }
-        let raw = ioctl::g_fmt::<v4l2r::bindings::v4l2_format>(&self.fd, self.queue).ok()?;
-        // SAFETY: G_FMT initialized the union member selected by the capture queue.
-        unsafe {
-            match self.queue {
-                QueueType::VideoCapture => {
-                    let pix = raw.fmt.pix;
-                    Some(DmaV4l2Color {
-                        colorspace: pix.colorspace,
-                        ycbcr_encoding: pix.__bindgen_anon_1.ycbcr_enc,
-                        quantization: pix.quantization,
-                        transfer: pix.xfer_func,
-                    })
-                }
-                QueueType::VideoCaptureMplane => {
-                    let pix = raw.fmt.pix_mp;
-                    Some(DmaV4l2Color {
-                        colorspace: pix.colorspace,
-                        ycbcr_encoding: u32::from(pix.__bindgen_anon_1.ycbcr_enc),
-                        quantization: u32::from(pix.quantization),
-                        transfer: u32::from(pix.xfer_func),
-                    })
-                }
-                _ => None,
-            }
-        }
+        let (colorspace, ycbcr_encoding, quantization, transfer) = self.v4l2_colorimetry().ok()?;
+        Some(DmaV4l2Color {
+            colorspace,
+            ycbcr_encoding,
+            quantization,
+            transfer,
+        })
     }
 
     pub fn source_fps(&self) -> Option<f64> {
@@ -743,6 +725,215 @@ impl CaptureStream {
                 sequence,
             },
             output,
+        ))
+    }
+
+    /// Probe a capture layout without changing the active stream.
+    pub(crate) fn try_dma_format(
+        &self,
+        fourcc: [u8; 4],
+        planes: usize,
+    ) -> std::result::Result<V4l2rFormat, String> {
+        if self.format.is_compressed() || planes == 0 || planes > 2 {
+            return Err("unsupported DMA capture layout".into());
+        }
+        if self.queue == QueueType::VideoCapture && planes != 1 {
+            return Err("capture queue does not support multiple planes".into());
+        }
+        if !FormatIterator::new(&self.fd, self.queue)
+            .any(|f| f.pixelformat == (&fourcc).into() && !f.flags.contains(FormatFlags::EMULATED))
+        {
+            return Err("capture format is unavailable".into());
+        }
+        let current: V4l2rFormat = ioctl::g_fmt(&self.fd, self.queue).map_err(|e| e.to_string())?;
+        if self.native_hdmirx_state.is_some() && current.pixelformat != (&fourcc).into() {
+            return Err("source-following capture format cannot be changed".into());
+        }
+        let request = V4l2rFormat {
+            width: self.resolution.width,
+            height: self.resolution.height,
+            pixelformat: (&fourcc).into(),
+            plane_fmt: vec![v4l2r::PlaneLayout::default(); planes],
+        };
+        let actual: V4l2rFormat =
+            ioctl::try_fmt(&self.fd, (self.queue, &request)).map_err(|e| e.to_string())?;
+        if actual.pixelformat != request.pixelformat
+            || actual.width != request.width
+            || actual.height != request.height
+            || actual.plane_fmt.len() != planes
+            || actual
+                .plane_fmt
+                .iter()
+                .any(|plane| plane.bytesperline != self.stride)
+        {
+            return Err("capture format negotiation changed the image layout".into());
+        }
+        Ok(actual)
+    }
+
+    /// Reallocate capture planes to the encoder's minimum sizes and export them.
+    /// On failure the caller must drop and reopen the capture stream.
+    pub(crate) fn export_dma_planes(
+        &mut self,
+        requested: &V4l2rFormat,
+        minimum_sizes: &[usize],
+    ) -> std::result::Result<Vec<Vec<(OwnedFd, usize)>>, String> {
+        if minimum_sizes.len() != requested.plane_fmt.len() {
+            return Err("capture and encoder plane counts differ".into());
+        }
+        let count = self.mappings.len() as u32;
+        ioctl::streamoff(&self.fd, self.queue).map_err(|e| e.to_string())?;
+        self.mappings.clear();
+        ioctl::reqbufs::<()>(
+            &self.fd,
+            self.queue,
+            MemoryType::Mmap,
+            0,
+            MemoryConsistency::empty(),
+        )
+        .map_err(|e| e.to_string())?;
+        let actual: V4l2rFormat =
+            ioctl::s_fmt(&mut self.fd, (self.queue, requested)).map_err(|e| e.to_string())?;
+        if actual.pixelformat != requested.pixelformat
+            || actual.width != requested.width
+            || actual.height != requested.height
+            || actual.plane_fmt.len() != minimum_sizes.len()
+            || actual
+                .plane_fmt
+                .iter()
+                .zip(&requested.plane_fmt)
+                .any(|(a, b)| a.bytesperline != b.bytesperline)
+        {
+            return Err("capture layout changed while allocating DMA buffers".into());
+        }
+        let mut format: v4l2r::bindings::v4l2_format =
+            ioctl::g_fmt(&self.fd, self.queue).map_err(|e| e.to_string())?;
+        // SAFETY: G_FMT initialized the union member selected by the queue type;
+        // minimum_sizes was checked against the negotiated plane count.
+        unsafe {
+            match self.queue {
+                QueueType::VideoCapture if minimum_sizes.len() == 1 => {
+                    format.fmt.pix.sizeimage = u32::try_from(minimum_sizes[0])
+                        .map_err(|_| "DMA buffer is too large")?
+                        .max(format.fmt.pix.sizeimage);
+                }
+                QueueType::VideoCaptureMplane => {
+                    for (plane, &minimum) in
+                        format.fmt.pix_mp.plane_fmt.iter_mut().zip(minimum_sizes)
+                    {
+                        plane.sizeimage = u32::try_from(minimum)
+                            .map_err(|_| "DMA buffer is too large")?
+                            .max(plane.sizeimage);
+                    }
+                }
+                _ => return Err("unsupported DMA capture queue".into()),
+            }
+        }
+        let created: v4l2r::bindings::v4l2_create_buffers =
+            ioctl::create_bufs(&self.fd, count, MemoryType::Mmap, format)
+                .map_err(|e| e.to_string())?;
+        if created.index != 0 || created.count == 0 {
+            return Err("unexpected capture buffer allocation".into());
+        }
+        let mut exports = Vec::with_capacity(created.count as usize);
+        for index in 0..created.count as usize {
+            let buffer: QueryBuffer =
+                ioctl::querybuf(&self.fd, self.queue, index).map_err(|e| e.to_string())?;
+            if buffer.planes.len() != minimum_sizes.len() {
+                return Err("unexpected capture plane count".into());
+            }
+            let mut mappings = Vec::with_capacity(buffer.planes.len());
+            let mut planes = Vec::with_capacity(buffer.planes.len());
+            for (plane_index, (plane, &minimum)) in
+                buffer.planes.iter().zip(minimum_sizes).enumerate()
+            {
+                if (plane.length as usize) < minimum {
+                    return Err("capture plane is smaller than the encoder requires".into());
+                }
+                mappings.push(
+                    ioctl::mmap(&self.fd, plane.mem_offset, plane.length)
+                        .map_err(|e| e.to_string())?,
+                );
+                let fd = ioctl::expbuf(
+                    &self.fd,
+                    self.queue,
+                    index,
+                    plane_index,
+                    ioctl::ExpbufFlags::CLOEXEC | ioctl::ExpbufFlags::RDWR,
+                )
+                .map_err(|e| e.to_string())?;
+                planes.push((fd, plane.length as usize));
+            }
+            self.mappings.push(mappings);
+            exports.push(planes);
+        }
+        self.queue_all_buffers().map_err(|e| e.to_string())?;
+        ioctl::streamon(&self.fd, self.queue).map_err(|e| e.to_string())?;
+        Ok(exports)
+    }
+
+    /// Hold each capture buffer until the consumer finishes with every plane.
+    pub(crate) fn with_next_dma_buffer<T>(
+        &mut self,
+        consume: impl FnOnce(usize) -> T,
+    ) -> std::result::Result<(CaptureMeta, T), CaptureReadError> {
+        let buffer = self.dequeue_buffer()?;
+        let index = buffer.as_v4l2_buffer().index as usize;
+        let sequence = buffer.as_v4l2_buffer().sequence as u64;
+        if index >= self.mappings.len() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid capture buffer index").into(),
+            );
+        }
+        let lease = BufferReturn(Some(|| {
+            self.queue_buffer(index as u32)
+                .map_err(|e| io::Error::other(e.to_string()))
+        }));
+        if buffer.as_v4l2_buffer().flags & v4l2r::bindings::V4L2_BUF_FLAG_ERROR != 0 {
+            lease.finish()?;
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
+        if buffer.as_v4l2_buffer().field != v4l2r::bindings::v4l2_field_V4L2_FIELD_NONE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Interlaced DMA frames are unsupported",
+            )
+            .into());
+        }
+        let mut total = 0usize;
+        if buffer.planes_iter().count() != self.mappings[index].len() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "Unexpected DMA plane count").into(),
+            );
+        }
+        for (mapping, plane) in self.mappings[index].iter().zip(buffer.planes_iter()) {
+            let used = *plane.bytesused as usize;
+            if plane.data_offset.copied().unwrap_or(0) != 0 || used == 0 || used > mapping.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid DMA capture plane",
+                )
+                .into());
+            }
+            total = total
+                .checked_add(used)
+                .ok_or_else(|| io::Error::other("DMA capture size overflow"))?;
+        }
+        if self.expected_capture_bytes() != Some(total) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected DMA capture payload",
+            )
+            .into());
+        }
+        let value = consume(index);
+        lease.finish()?;
+        Ok((
+            CaptureMeta {
+                bytes_used: total,
+                sequence,
+            },
+            value,
         ))
     }
 
