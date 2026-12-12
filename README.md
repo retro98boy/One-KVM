@@ -58,6 +58,15 @@ are read once per process.
 - `ONE_KVM_H264_MAX_FPS`: unset by default; set an integer from `1` to `120` to limit H.264 encoding. Read once per process.
 - `ONE_KVM_RKMPP_DMABUF`: enabled by default for eligible raw capture with the `rkmpp` feature; `0` disables it. Evaluated when selecting a DMA pipeline; MJPEG input additionally requires `ONE_KVM_RKMPP_MJPEG_DMABUF=1`.
 
+MJPEG mode can use a V4L2 M2M JPEG encoder for supported raw input formats.
+The existing encoder setting selects `Auto` (try V4L2, then software),
+`V4L2 M2M` (require V4L2), or `Software`. Encoded JPEG/MJPEG capture is
+passed through. While MJPEG is active, `/api/stream/status` reports
+the selected path as
+`mjpeg_encoder` (`v4l2m2m`, `software`, or `passthrough`). The `backend` field
+for MJPEG in `/api/stream/codecs` is the preferred detected capability, not
+the configured or currently active encoder.
+
 ## Installation
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases).

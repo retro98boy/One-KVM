@@ -208,7 +208,7 @@ pub struct VideoCodecInfo {
     pub protocol: String,
     /// Whether hardware accelerated
     pub hardware: bool,
-    /// Encoder backend name (e.g., "vaapi", "nvenc", "software")
+    /// Preferred detected backend, which may differ from the active encoder.
     pub backend: Option<String>,
     /// Whether this codec is available
     pub available: bool,
@@ -235,6 +235,30 @@ pub struct AvailableCodecsResponse {
     pub backends: Vec<EncoderBackendInfo>,
     /// Available codecs (for backward compatibility)
     pub codecs: Vec<VideoCodecInfo>,
+}
+
+fn codec_info(capability: crate::video::codec::registry::StreamCodecCapability) -> VideoCodecInfo {
+    use crate::video::codec::registry::{StreamCodec, VideoEncoderType};
+
+    let (id, name, protocol) = match capability.codec {
+        StreamCodec::Mjpeg => ("mjpeg", "MJPEG / HTTP", "http"),
+        StreamCodec::Video(VideoEncoderType::H264) => ("h264", "H.264 / WebRTC", "webrtc"),
+        StreamCodec::Video(VideoEncoderType::H265) => ("h265", "H.265 / WebRTC", "webrtc"),
+        StreamCodec::Video(VideoEncoderType::VP8) => ("vp8", "VP8 / WebRTC", "webrtc"),
+        StreamCodec::Video(VideoEncoderType::VP9) => ("vp9", "VP9 / WebRTC", "webrtc"),
+    };
+    let backend = capability.backend.map(|backend| match capability.codec {
+        StreamCodec::Mjpeg => format!("{backend:?}").to_lowercase(),
+        StreamCodec::Video(_) => backend.to_string(),
+    });
+    VideoCodecInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        protocol: protocol.to_string(),
+        hardware: capability.is_hardware,
+        backend,
+        available: capability.backend.is_some(),
+    }
 }
 
 /// Stream constraints response
@@ -315,18 +339,16 @@ pub async fn stream_set_bitrate(
 
 /// Get available video codecs
 pub async fn stream_codecs_list() -> Json<AvailableCodecsResponse> {
-    use crate::video::codec::registry::{EncoderRegistry, VideoEncoderType};
+    use crate::video::codec::registry::EncoderRegistry;
 
     let registry = EncoderRegistry::global();
 
     // Build backends list
     let mut backends = Vec::new();
     for backend in registry.available_backends() {
-        let formats = registry.formats_for_backend(backend);
-        let format_ids: Vec<String> = formats
-            .iter()
-            .copied()
-            .map(crate::video::codec_constraints::encoder_codec_to_id)
+        let format_ids: Vec<String> = registry
+            .format_ids_for_backend(backend)
+            .into_iter()
             .map(String::from)
             .collect();
 
@@ -338,62 +360,11 @@ pub async fn stream_codecs_list() -> Json<AvailableCodecsResponse> {
         });
     }
 
-    // Build codecs list (for backward compatibility)
-    let mut codecs = Vec::new();
-
-    // MJPEG is always available (HTTP streaming)
-    codecs.push(VideoCodecInfo {
-        id: "mjpeg".to_string(),
-        name: "MJPEG / HTTP".to_string(),
-        protocol: "http".to_string(),
-        hardware: false,
-        backend: Some("software".to_string()),
-        available: true,
-    });
-
-    // Check H264 availability (supports software fallback)
-    let h264_encoder = registry.best_available_encoder(VideoEncoderType::H264);
-    codecs.push(VideoCodecInfo {
-        id: "h264".to_string(),
-        name: "H.264 / WebRTC".to_string(),
-        protocol: "webrtc".to_string(),
-        hardware: h264_encoder.map(|e| e.is_hardware).unwrap_or(false),
-        backend: h264_encoder.map(|e| e.backend.to_string()),
-        available: h264_encoder.is_some(),
-    });
-
-    // Check H265 availability (now supports software too)
-    let h265_encoder = registry.best_available_encoder(VideoEncoderType::H265);
-    codecs.push(VideoCodecInfo {
-        id: "h265".to_string(),
-        name: "H.265 / WebRTC".to_string(),
-        protocol: "webrtc".to_string(),
-        hardware: h265_encoder.map(|e| e.is_hardware).unwrap_or(false),
-        backend: h265_encoder.map(|e| e.backend.to_string()),
-        available: h265_encoder.is_some(),
-    });
-
-    // Check VP8 availability (now supports software too)
-    let vp8_encoder = registry.best_available_encoder(VideoEncoderType::VP8);
-    codecs.push(VideoCodecInfo {
-        id: "vp8".to_string(),
-        name: "VP8 / WebRTC".to_string(),
-        protocol: "webrtc".to_string(),
-        hardware: vp8_encoder.map(|e| e.is_hardware).unwrap_or(false),
-        backend: vp8_encoder.map(|e| e.backend.to_string()),
-        available: vp8_encoder.is_some(),
-    });
-
-    // Check VP9 availability (now supports software too)
-    let vp9_encoder = registry.best_available_encoder(VideoEncoderType::VP9);
-    codecs.push(VideoCodecInfo {
-        id: "vp9".to_string(),
-        name: "VP9 / WebRTC".to_string(),
-        protocol: "webrtc".to_string(),
-        hardware: vp9_encoder.map(|e| e.is_hardware).unwrap_or(false),
-        backend: vp9_encoder.map(|e| e.backend.to_string()),
-        available: vp9_encoder.is_some(),
-    });
+    let codecs = registry
+        .stream_codecs()
+        .into_iter()
+        .map(codec_info)
+        .collect();
 
     Json(AvailableCodecsResponse {
         success: true,
@@ -494,5 +465,58 @@ pub async fn snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .body(Body::from("No frame available"))
             .unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::codec::registry::{
+        EncoderBackend, StreamCodec, StreamCodecCapability, VideoEncoderType,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn codec_info_keeps_existing_api_fields_and_values() {
+        let cases = [
+            (
+                StreamCodec::Mjpeg,
+                Some(EncoderBackend::V4l2m2m),
+                true,
+                json!({"id":"mjpeg", "name":"MJPEG / HTTP", "protocol":"http", "hardware":true, "backend":"v4l2m2m", "available":true}),
+            ),
+            (
+                StreamCodec::Video(VideoEncoderType::H264),
+                Some(EncoderBackend::Software),
+                false,
+                json!({"id":"h264", "name":"H.264 / WebRTC", "protocol":"webrtc", "hardware":false, "backend":"Software", "available":true}),
+            ),
+            (
+                StreamCodec::Video(VideoEncoderType::H265),
+                None,
+                false,
+                json!({"id":"h265", "name":"H.265 / WebRTC", "protocol":"webrtc", "hardware":false, "backend":null, "available":false}),
+            ),
+            (
+                StreamCodec::Video(VideoEncoderType::VP8),
+                None,
+                false,
+                json!({"id":"vp8", "name":"VP8 / WebRTC", "protocol":"webrtc", "hardware":false, "backend":null, "available":false}),
+            ),
+            (
+                StreamCodec::Video(VideoEncoderType::VP9),
+                None,
+                false,
+                json!({"id":"vp9", "name":"VP9 / WebRTC", "protocol":"webrtc", "hardware":false, "backend":null, "available":false}),
+            ),
+        ];
+        for (codec, backend, is_hardware, expected) in cases {
+            let info = codec_info(StreamCodecCapability {
+                codec,
+                backend,
+                is_hardware,
+            });
+            assert_eq!(serde_json::to_value(info).unwrap(), expected);
+        }
     }
 }

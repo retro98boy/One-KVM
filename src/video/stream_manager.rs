@@ -145,6 +145,18 @@ impl VideoStreamManager {
         }
     }
 
+    /// Retry a failed MJPEG stream when the encoder preference changes.
+    pub async fn resume_capture_after_encoder_change(self: &Arc<Self>) {
+        let mode = self.mode.read().await.clone();
+        if should_retry_jpeg_encoder(mode, self.streamer.state().await) {
+            if let Err(error) = self.start().await {
+                tracing::warn!("Failed to retry MJPEG capture after encoder change: {error}");
+            }
+        } else {
+            self.resume_capture_if_requested().await;
+        }
+    }
+
     /// Check if mode switching is in progress
     pub fn is_switching(&self) -> bool {
         self.switching.load(Ordering::SeqCst)
@@ -617,6 +629,8 @@ impl VideoStreamManager {
             config_changing: self.streamer.is_config_changing(),
             error: if state == StreamerState::Error {
                 Some("Video stream error".to_string())
+            } else if state == StreamerState::JpegEncoderError {
+                Some("JPEG encoder failed; restart the stream to retry".to_string())
             } else if state.is_no_signal_like() {
                 Some("No video signal".to_string())
             } else {
@@ -661,6 +675,7 @@ impl VideoStreamManager {
     pub async fn stats(&self) -> StreamerStats {
         let mut s = self.streamer.stats().await;
         if *self.mode.read().await == StreamMode::WebRTC {
+            s.mjpeg_encoder = None;
             let (res, fmt, tgt_fps) = self.webrtc_streamer.current_video_geometry().await;
             s.format = Some(fmt.to_string());
             s.resolution = Some((res.width, res.height));
@@ -861,10 +876,30 @@ fn codec_to_string(codec: crate::video::codec::VideoCodecType) -> String {
     }
 }
 
+fn should_retry_jpeg_encoder(mode: StreamMode, state: StreamerState) -> bool {
+    mode == StreamMode::Mjpeg && state == StreamerState::JpegEncoderError
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::video::codec::VideoCodecType;
+
+    #[test]
+    fn retry_encoder_only_for_failed_mjpeg() {
+        assert!(should_retry_jpeg_encoder(
+            StreamMode::Mjpeg,
+            StreamerState::JpegEncoderError
+        ));
+        assert!(!should_retry_jpeg_encoder(
+            StreamMode::Mjpeg,
+            StreamerState::Streaming
+        ));
+        assert!(!should_retry_jpeg_encoder(
+            StreamMode::WebRTC,
+            StreamerState::JpegEncoderError
+        ));
+    }
 
     #[test]
     fn test_codec_to_string() {

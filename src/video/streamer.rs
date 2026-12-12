@@ -33,6 +33,25 @@ use crate::video::capture::{
 use crate::video::recovery::{wait_for_source_change, CaptureRecoveryPolicy};
 
 const MIN_CAPTURE_FRAME_SIZE: usize = 128;
+// Three attempts total: the initial encode and two retries.
+const JPEG_RETRY_LIMIT: u32 = 3;
+const JPEG_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct JpegEncoderRetry {
+    failures: u32,
+}
+
+impl JpegEncoderRetry {
+    fn failed(&mut self) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.failures >= JPEG_RETRY_LIMIT
+    }
+
+    fn recovered(&mut self) -> bool {
+        std::mem::take(&mut self.failures) != 0
+    }
+}
 
 /// Streamer configuration
 #[derive(Debug, Clone)]
@@ -84,6 +103,8 @@ pub enum StreamerState {
     UvcCaptureStall,
     /// Error occurred
     Error,
+    /// JPEG retries were exhausted; capture has stopped until it is retried.
+    JpegEncoderError,
     /// Device was lost (unplugged)
     DeviceLost,
     /// Device is being recovered (reconnecting)
@@ -104,6 +125,7 @@ impl StreamerState {
             StreamerState::UvcUsbError => "uvc_usb_error",
             StreamerState::UvcCaptureStall => "uvc_capture_stall",
             StreamerState::Error => "error",
+            StreamerState::JpegEncoderError => "mjpeg_encoder_error",
             StreamerState::DeviceLost => "device_lost",
             StreamerState::Recovering => "recovering",
             StreamerState::Busy => "device_busy",
@@ -123,6 +145,7 @@ impl StreamerState {
             "uvc_usb_error" => StreamerState::UvcUsbError,
             "uvc_capture_stall" => StreamerState::UvcCaptureStall,
             "error" => StreamerState::Error,
+            "mjpeg_encoder_error" => StreamerState::JpegEncoderError,
             "device_lost" => StreamerState::DeviceLost,
             "recovering" => StreamerState::Recovering,
             "device_busy" | "busy" => StreamerState::Busy,
@@ -148,6 +171,7 @@ impl StreamerState {
             StreamerState::Ready => ("ready", None),
             StreamerState::Uninitialized => ("uninitialized", None),
             StreamerState::Error => ("error", None),
+            StreamerState::JpegEncoderError => ("error", Some("mjpeg_encoder_failed")),
             StreamerState::NoSignal => ("no_signal", Some("no_signal")),
             StreamerState::NoCable => ("no_signal", Some("no_cable")),
             StreamerState::NoSync => ("no_signal", Some("no_sync")),
@@ -640,7 +664,14 @@ impl Streamer {
         // capture thread here: it would contend for the same video node and
         // overwrite `direct_handle`, making the original thread impossible to
         // join from `stop()`.
-        if self.direct_active.load(Ordering::SeqCst) {
+        if state == StreamerState::JpegEncoderError {
+            // The error is published before the capture worker finishes cleanup.
+            // An explicit restart must wait for it to release the video device.
+            let previous = self.direct_handle.lock().await.take();
+            if let Some(handle) = previous {
+                let _ = handle.await;
+            }
+        } else if self.direct_active.load(Ordering::SeqCst) {
             debug!("Capture thread is already active; waiting for its recovery loop");
             return Ok(());
         }
@@ -832,6 +863,7 @@ impl Streamer {
 
         // Consecutive recovery attempts, shared with the common retry policy.
         let mut no_signal_restart_count: u32 = 0;
+        let mut jpeg_retry = JpegEncoderRetry::default();
         let mut no_consumers_since: Option<std::time::Instant> = None;
 
         'session: loop {
@@ -1214,7 +1246,9 @@ impl Streamer {
                     // first recovered frame so a reconnect can remain attached
                     // to this (still single) capture thread.
                     self.mjpeg_handler.set_online();
-                    set_state(StreamerState::Streaming);
+                    if jpeg_retry.failures == 0 {
+                        set_state(StreamerState::Streaming);
+                    }
 
                     let fps_val = source_fps;
                     let recovered_device = device_path.display().to_string();
@@ -1241,7 +1275,26 @@ impl Streamer {
                 }
 
                 self.snapshot_slot.publish(&frame);
-                self.mjpeg_handler.update_frame(frame);
+                match self.mjpeg_handler.try_update_frame(frame) {
+                    Err(error) => {
+                        if jpeg_retry.failed() {
+                            error!(
+                                "JPEG encoding failed after {JPEG_RETRY_LIMIT} attempts: {error}"
+                            );
+                            set_retry(0);
+                            go_offline();
+                            set_state(StreamerState::JpegEncoderError);
+                            break 'capture;
+                        }
+                        std::thread::sleep(JPEG_RETRY_DELAY);
+                        continue 'capture;
+                    }
+                    Ok(true) if jpeg_retry.recovered() => {
+                        set_retry(0);
+                        set_state(StreamerState::Streaming);
+                    }
+                    Ok(_) => {}
+                }
 
                 fps_frame_count += 1;
                 let fps_elapsed = last_fps_time.elapsed();
@@ -1279,7 +1332,9 @@ impl Streamer {
     /// `Streaming` or any no-signal-like state (capture thread still alive).
     pub async fn is_streaming(&self) -> bool {
         let s = self.state().await;
-        s == StreamerState::Streaming || s.is_no_signal_like()
+        s == StreamerState::Streaming
+            || s == StreamerState::JpegEncoderError
+            || s.is_no_signal_like()
     }
 
     pub async fn re_init_device(self: &Arc<Self>, device_path: &str) -> Result<()> {
@@ -1328,6 +1383,7 @@ impl Streamer {
             clients: self.mjpeg_handler.client_count(),
             target_fps: config.fps,
             fps,
+            mjpeg_encoder: self.mjpeg_handler.active_encoder(),
         }
     }
 
@@ -1575,6 +1631,9 @@ pub struct StreamerStats {
     pub target_fps: u32,
     /// Current actual FPS
     pub fps: f32,
+    /// Active MJPEG encoding path, if a frame has been processed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mjpeg_encoder: Option<&'static str>,
 }
 
 fn probe_subdev_signal(
@@ -1602,5 +1661,27 @@ impl serde::Serialize for StreamerState {
         S: serde::Serializer,
     {
         serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_failures_stop_after_bounded_attempts() {
+        let mut retry = JpegEncoderRetry::default();
+        assert!(!retry.failed());
+        assert!(retry.recovered());
+        assert!(!retry.recovered());
+        assert!(!retry.failed());
+        assert!(!retry.failed());
+        assert!(retry.failed());
+        assert_eq!(
+            StreamerState::JpegEncoderError.external_state(),
+            ("error", Some("mjpeg_encoder_failed"))
+        );
+        // An explicit stream restart creates a fresh retry budget.
+        assert!(!JpegEncoderRetry::default().failed());
     }
 }

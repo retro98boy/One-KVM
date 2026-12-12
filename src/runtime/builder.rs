@@ -302,6 +302,15 @@ async fn build_streamer(
     format: PixelFormat,
     resolution: Resolution,
 ) -> Arc<Streamer> {
+    // Probe once before capture starts, so later codec-list requests do not
+    // open encoder devices while they are in use.
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        tokio::task::spawn_blocking(crate::video::codec::v4l2_jpeg::V4l2JpegEncoder::available)
+            .await
+    {
+        tracing::error!("JPEG encoder probe task failed: {error}");
+    }
     tracing::debug!(
         "Parsed video config: {} @ {}x{}",
         format,
@@ -313,6 +322,9 @@ async fn build_streamer(
     streamer
         .mjpeg_handler()
         .set_jpeg_quality(config.video.quality.clamp(1, 100) as u8);
+    streamer
+        .mjpeg_handler()
+        .set_encoder_backend(&config.stream.encoder);
     if let Some(device_path) = config.video.device.as_ref() {
         if let Err(error) = streamer
             .apply_video_config(device_path, format, resolution, config.video.fps)

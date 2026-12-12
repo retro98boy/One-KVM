@@ -54,6 +54,13 @@ V4L2 DMA-BUF H.264 路径会使用与编码器协商的帧间隔，必要时在�
 - `ONE_KVM_H264_MAX_FPS`：默认不设置；可设为 `1` 到 `120` 的整数以限制 H.264 编码帧率，每个进程读取一次。
 - `ONE_KVM_RKMPP_DMABUF`：启用 `rkmpp` feature 时，符合条件的原始帧默认启用；`0` 禁用。选择 DMA 路径时读取，MJPEG 输入还需设置 `ONE_KVM_RKMPP_MJPEG_DMABUF=1`。
 
+MJPEG 模式可使用 V4L2 M2M JPEG 编码器处理支持的原始输入格式。现有编码器设置
+中的 `Auto` 会先尝试 V4L2，失败后使用软件编码；`V4L2 M2M` 要求硬件编码，
+`Software` 使用软件编码。采集源已输出 JPEG/MJPEG 时直接发送。
+MJPEG 运行时，`/api/stream/status` 的 `mjpeg_encoder` 显示实际使用的路径
+（`v4l2m2m`、`software` 或 `passthrough`）。`/api/stream/codecs` 中 MJPEG 的
+`backend` 表示优先检测到的能力，不代表用户配置或当前实际使用的编码器。
+
 ## 安装使用
 
 预编译文件在 [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases)。

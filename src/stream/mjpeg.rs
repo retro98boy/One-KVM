@@ -2,7 +2,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex as ParkingMutex;
 use parking_lot::RwLock as ParkingRwLock;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -11,7 +11,8 @@ use tracing::{info, warn};
 
 /// Generation token paired with `client_id` so [`unregister_client`] ignores stale drops.
 pub type ClientGeneration = u64;
-use crate::video::codec::traits::{Encoder, EncoderConfig};
+use crate::config::EncoderType;
+use crate::video::codec::traits::{EncodedFrame, EncoderConfig};
 use crate::video::codec::JpegEncoder;
 use crate::video::format::PixelFormat;
 use crate::video::VideoFrame;
@@ -28,9 +29,138 @@ struct RawFrameFingerprint {
     quality: u32,
 }
 struct JpegEncoderState {
-    encoder: JpegEncoder,
+    encoder: JpegBackend,
+    resolution: crate::video::format::Resolution,
+    format: PixelFormat,
+    stride: u32,
+    quality: u32,
+    quality_retry: Option<(u32, Instant)>,
     last_input: Option<RawFrameFingerprint>,
     last_frame: Option<VideoFrame>,
+}
+
+enum JpegBackend {
+    Software(JpegEncoder),
+    #[cfg(target_os = "linux")]
+    V4l2(crate::video::codec::v4l2_jpeg::V4l2JpegEncoder),
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JpegBackendKind {
+    Auto,
+    Software,
+    V4l2,
+    Passthrough,
+    Inactive,
+}
+
+impl JpegBackendKind {
+    fn load(value: &AtomicU8) -> Self {
+        match value.load(Ordering::SeqCst) {
+            x if x == Self::Auto as u8 => Self::Auto,
+            x if x == Self::Software as u8 => Self::Software,
+            x if x == Self::V4l2 as u8 => Self::V4l2,
+            x if x == Self::Passthrough as u8 => Self::Passthrough,
+            _ => Self::Inactive,
+        }
+    }
+
+    fn store(self, value: &AtomicU8) {
+        value.store(self as u8, Ordering::SeqCst);
+    }
+}
+
+impl JpegEncoderState {
+    fn new(frame: &VideoFrame, quality: u32, preference: JpegBackendKind) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let encoder = if preference != JpegBackendKind::Software {
+            match crate::video::codec::v4l2_jpeg::V4l2JpegEncoder::new(frame, quality) {
+                Ok(encoder) => JpegBackend::V4l2(encoder),
+                Err(error) if preference == JpegBackendKind::Auto => {
+                    info!("MJPEG: V4L2 JPEG unavailable ({error}); using software JPEG");
+                    JpegBackend::Software(
+                        JpegEncoder::new(EncoderConfig::jpeg(frame.resolution, quality))
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            JpegBackend::Software(
+                JpegEncoder::new(EncoderConfig::jpeg(frame.resolution, quality))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let encoder = if preference == JpegBackendKind::V4l2 {
+            return Err("V4L2 JPEG is only available on Linux".into());
+        } else {
+            JpegBackend::Software(
+                JpegEncoder::new(EncoderConfig::jpeg(frame.resolution, quality))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        Ok(Self {
+            encoder,
+            resolution: frame.resolution,
+            format: frame.format,
+            stride: frame.stride,
+            quality,
+            quality_retry: None,
+            last_input: None,
+            last_frame: None,
+        })
+    }
+
+    fn set_quality(&mut self, quality: u32) -> Result<(), String> {
+        match &mut self.encoder {
+            JpegBackend::Software(encoder) => {
+                encoder.set_quality(quality).map_err(|e| e.to_string())?
+            }
+            #[cfg(target_os = "linux")]
+            JpegBackend::V4l2(encoder) => encoder.set_quality(quality)?,
+        }
+        self.quality = quality;
+        Ok(())
+    }
+
+    fn recreate_for_quality(
+        &mut self,
+        frame: &VideoFrame,
+        quality: u32,
+        preference: JpegBackendKind,
+    ) -> Result<(), String> {
+        // Do not discard a working encoder until its replacement is ready.
+        let replacement = Self::new(frame, quality, preference)?;
+        *self = replacement;
+        Ok(())
+    }
+
+    fn encode(&mut self, frame: &VideoFrame, sequence: u64) -> Result<EncodedFrame, String> {
+        match &mut self.encoder {
+            JpegBackend::Software(encoder) => match frame.format {
+                PixelFormat::Yuyv => encoder.encode_yuyv(frame.data(), sequence),
+                PixelFormat::Yvyu => encoder.encode_yvyu(frame.data(), sequence),
+                PixelFormat::Nv12 => encoder.encode_nv12(frame.data(), sequence),
+                PixelFormat::Nv16 => encoder.encode_nv16(frame.data(), sequence),
+                PixelFormat::Nv24 => encoder.encode_nv24(frame.data(), sequence),
+                PixelFormat::Rgb24 => encoder.encode_rgb(frame.data(), sequence),
+                PixelFormat::Bgr24 => encoder.encode_bgr(frame.data(), sequence),
+                _ => {
+                    return Err(format!(
+                        "Unsupported format for JPEG encoding: {}",
+                        frame.format
+                    ))
+                }
+            }
+            .map_err(|e| e.to_string()),
+            #[cfg(target_os = "linux")]
+            JpegBackend::V4l2(encoder) => encoder
+                .encode(frame)
+                .map(|bytes| EncodedFrame::jpeg(bytes.into(), frame.resolution, sequence)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +256,9 @@ pub struct MjpegStreamHandler {
     dropped_same_frames: AtomicU64,
     max_drop_same_frames: AtomicU64,
     jpeg_encoder: ParkingMutex<Option<JpegEncoderState>>,
+    jpeg_backend: AtomicU8,
+    active_jpeg_backend: AtomicU8,
+    last_jpeg_error: ParkingMutex<Option<String>>,
     jpeg_quality: AtomicU64,
 }
 
@@ -144,6 +277,9 @@ impl MjpegStreamHandler {
             clients: ParkingRwLock::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
             jpeg_encoder: ParkingMutex::new(None),
+            jpeg_backend: AtomicU8::new(JpegBackendKind::Auto as u8),
+            active_jpeg_backend: AtomicU8::new(JpegBackendKind::Inactive as u8),
+            last_jpeg_error: ParkingMutex::new(None),
             auto_pause_config: ParkingRwLock::new(AutoPauseConfig::default()),
             last_frame_ts: ParkingRwLock::new(None),
             dropped_same_frames: AtomicU64::new(0),
@@ -157,7 +293,50 @@ impl MjpegStreamHandler {
         self.jpeg_quality.store(clamped, Ordering::Relaxed);
     }
 
+    /// Use the existing stream encoder preference for raw-to-JPEG encoding.
+    pub fn set_encoder_backend(&self, encoder: &EncoderType) {
+        let backend = match encoder {
+            EncoderType::Auto => JpegBackendKind::Auto,
+            EncoderType::V4l2m2m => JpegBackendKind::V4l2,
+            EncoderType::Software => JpegBackendKind::Software,
+            _ => {
+                info!(
+                    "MJPEG uses software JPEG with the {} encoder preference",
+                    encoder.display_name()
+                );
+                JpegBackendKind::Software
+            }
+        };
+        if self.jpeg_backend.swap(backend as u8, Ordering::SeqCst) != backend as u8 {
+            let mut encoder = self.jpeg_encoder.lock();
+            encoder.take();
+            self.last_jpeg_error.lock().take();
+            JpegBackendKind::Inactive.store(&self.active_jpeg_backend);
+        }
+    }
+
+    pub(crate) fn active_encoder(&self) -> Option<&'static str> {
+        match JpegBackendKind::load(&self.active_jpeg_backend) {
+            JpegBackendKind::Software => Some("software"),
+            JpegBackendKind::V4l2 => Some("v4l2m2m"),
+            JpegBackendKind::Passthrough => Some("passthrough"),
+            _ => None,
+        }
+    }
+
     pub fn update_frame(&self, frame: VideoFrame) {
+        let _ = self.try_update_frame(frame);
+    }
+
+    pub(crate) fn try_update_frame(&self, frame: VideoFrame) -> Result<bool, String> {
+        self.update_frame_with_backend(frame, JpegBackendKind::Passthrough)
+    }
+
+    fn update_frame_with_backend(
+        &self,
+        frame: VideoFrame,
+        compressed_backend: JpegBackendKind,
+    ) -> Result<bool, String> {
         let has_clients = !self.clients.read().is_empty();
         if !has_clients {
             self.dropped_same_frames.store(0, Ordering::Relaxed);
@@ -166,22 +345,32 @@ impl MjpegStreamHandler {
             *self.last_frame_ts.write() = Some(Instant::now());
 
             if frame.format.is_compressed() {
+                compressed_backend.store(&self.active_jpeg_backend);
                 self.current_frame.store(Arc::new(Some(frame)));
             } else {
                 self.current_frame.store(Arc::new(None));
             }
-            return;
+            return Ok(false);
         }
 
         let frame = if !frame.format.is_compressed() {
             match self.encode_to_jpeg(&frame) {
-                Ok(jpeg_frame) => jpeg_frame,
+                Ok(jpeg_frame) => {
+                    self.last_jpeg_error.lock().take();
+                    jpeg_frame
+                }
                 Err(e) => {
-                    warn!("Failed to encode frame to JPEG: {}", e);
-                    return;
+                    let mut last_error = self.last_jpeg_error.lock();
+                    if last_error.as_deref() != Some(e.as_str()) {
+                        warn!("Failed to encode frame to JPEG: {}", e);
+                        *last_error = Some(e.clone());
+                    }
+                    return Err(e);
                 }
             }
         } else {
+            self.last_jpeg_error.lock().take();
+            compressed_backend.store(&self.active_jpeg_backend);
             frame
         };
 
@@ -201,7 +390,7 @@ impl MjpegStreamHandler {
 
                     if !should_force_send {
                         self.dropped_same_frames.fetch_add(1, Ordering::Relaxed);
-                        return;
+                        return Ok(true);
                     }
                 }
             }
@@ -215,13 +404,52 @@ impl MjpegStreamHandler {
         self.current_frame.store(Arc::new(Some(frame)));
 
         let _ = self.frame_notify.send(());
+        Ok(true)
     }
     fn encode_to_jpeg(&self, frame: &VideoFrame) -> Result<VideoFrame, String> {
         let resolution = frame.resolution;
         let sequence = self.sequence.load(Ordering::Relaxed);
         let desired_quality = self.jpeg_quality.load(Ordering::Relaxed) as u32;
-        // Keep only a fingerprint and the encoded output, not a second raw
-        // frame. Unchanged input can reuse JPEG bytes even for forced refreshes.
+        let mut encoder_guard = self.jpeg_encoder.lock();
+        let preference = JpegBackendKind::load(&self.jpeg_backend);
+        let needs_encoder = encoder_guard.as_ref().is_none_or(|state| {
+            state.resolution != resolution
+                || state.format != frame.format
+                || state.stride != frame.stride
+        });
+        if needs_encoder {
+            // Some devices allow only one encoder context at a time.
+            encoder_guard.take();
+            JpegBackendKind::Inactive.store(&self.active_jpeg_backend);
+            *encoder_guard = Some(JpegEncoderState::new(frame, desired_quality, preference)?);
+        }
+        let state = encoder_guard.as_mut().expect("JPEG encoder initialized");
+        const QUALITY_RETRY_DELAY: Duration = Duration::from_secs(1);
+        let retry_quality = state
+            .quality_retry
+            .is_none_or(|(quality, after)| quality != desired_quality || Instant::now() >= after);
+        if state.quality != desired_quality && retry_quality {
+            if let Err(error) = state.set_quality(desired_quality) {
+                debug!("Recreating JPEG encoder after quality change: {error}");
+                match state.recreate_for_quality(frame, desired_quality, preference) {
+                    Ok(()) => {}
+                    Err(rebuild_error) => {
+                        let previous_quality = state.quality;
+                        if let Err(restore_error) = state.set_quality(previous_quality) {
+                            warn!("Could not restore JPEG quality: {restore_error}");
+                        }
+                        warn!(
+                            "Keeping JPEG encoder at quality {previous_quality}: {rebuild_error}"
+                        );
+                        state.quality_retry =
+                            Some((desired_quality, Instant::now() + QUALITY_RETRY_DELAY));
+                    }
+                }
+            } else {
+                state.quality_retry = None;
+            }
+        }
+        // Cache the quality actually in use if a requested change failed.
         let fingerprint = RawFrameFingerprint {
             resolution,
             format: frame.format,
@@ -229,25 +457,8 @@ impl MjpegStreamHandler {
             online: frame.online,
             len: frame.len(),
             hash: frame.get_hash(),
-            quality: desired_quality,
+            quality: state.quality,
         };
-
-        let mut encoder_guard = self.jpeg_encoder.lock();
-        if encoder_guard.is_none() {
-            let config = EncoderConfig::jpeg(resolution, desired_quality);
-            let encoder = JpegEncoder::new(config)
-                .map_err(|e| format!("Failed to create JPEG encoder: {}", e))?;
-            debug!(
-                "Created JPEG encoder for MJPEG stream: {}x{} (q={})",
-                resolution.width, resolution.height, desired_quality
-            );
-            *encoder_guard = Some(JpegEncoderState {
-                encoder,
-                last_input: None,
-                last_frame: None,
-            });
-        }
-        let state = encoder_guard.as_mut().expect("JPEG encoder initialized");
         if state.last_input == Some(fingerprint) {
             if let Some(mut cached) = state.last_frame.clone() {
                 cached.sequence = sequence;
@@ -256,54 +467,30 @@ impl MjpegStreamHandler {
                 return Ok(cached);
             }
         }
-        let encoder = &mut state.encoder;
-
-        if encoder.config().resolution != resolution {
-            debug!(
-                "Resolution changed, recreating JPEG encoder: {}x{}",
-                resolution.width, resolution.height
-            );
-            let config = EncoderConfig::jpeg(resolution, desired_quality);
-            *encoder =
-                JpegEncoder::new(config).map_err(|e| format!("Failed to create encoder: {}", e))?;
-        } else if encoder.config().quality != desired_quality {
-            if let Err(e) = encoder.set_quality(desired_quality) {
-                warn!("Failed to set JPEG quality: {}, recreating encoder", e);
-                let config = EncoderConfig::jpeg(resolution, desired_quality);
-                *encoder = JpegEncoder::new(config)
-                    .map_err(|e| format!("Failed to create encoder: {}", e))?;
+        let encoded = match state.encode(frame, sequence) {
+            Ok(encoded) => encoded,
+            #[cfg(target_os = "linux")]
+            Err(error)
+                if preference == JpegBackendKind::Auto
+                    && matches!(state.encoder, JpegBackend::V4l2(_)) =>
+            {
+                warn!("MJPEG: V4L2 JPEG encoding failed ({error}); using software JPEG");
+                *state = JpegEncoderState::new(frame, desired_quality, JpegBackendKind::Software)?;
+                state.encode(frame, sequence)?
             }
-        }
-
-        let encoded = match frame.format {
-            PixelFormat::Yuyv => encoder
-                .encode_yuyv(frame.data(), sequence)
-                .map_err(|e| format!("YUYV encode failed: {}", e))?,
-            PixelFormat::Yvyu => encoder
-                .encode_yvyu(frame.data(), sequence)
-                .map_err(|e| format!("YVYU encode failed: {}", e))?,
-            PixelFormat::Nv12 => encoder
-                .encode_nv12(frame.data(), sequence)
-                .map_err(|e| format!("NV12 encode failed: {}", e))?,
-            PixelFormat::Nv16 => encoder
-                .encode_nv16(frame.data(), sequence)
-                .map_err(|e| format!("NV16 encode failed: {}", e))?,
-            PixelFormat::Nv24 => encoder
-                .encode_nv24(frame.data(), sequence)
-                .map_err(|e| format!("NV24 encode failed: {}", e))?,
-            PixelFormat::Rgb24 => encoder
-                .encode_rgb(frame.data(), sequence)
-                .map_err(|e| format!("RGB encode failed: {}", e))?,
-            PixelFormat::Bgr24 => encoder
-                .encode_bgr(frame.data(), sequence)
-                .map_err(|e| format!("BGR encode failed: {}", e))?,
-            _ => {
-                return Err(format!(
-                    "Unsupported format for JPEG encoding: {}",
-                    frame.format
-                ));
+            Err(error) => {
+                // A failed V4L2 encode stops its queues; reopen on the next frame.
+                encoder_guard.take();
+                JpegBackendKind::Inactive.store(&self.active_jpeg_backend);
+                return Err(error);
             }
         };
+        let backend = match &state.encoder {
+            JpegBackend::Software(_) => JpegBackendKind::Software,
+            #[cfg(target_os = "linux")]
+            JpegBackend::V4l2(_) => JpegBackendKind::V4l2,
+        };
+        backend.store(&self.active_jpeg_backend);
 
         let mut jpeg = VideoFrame::new(encoded.data, resolution, PixelFormat::Mjpeg, 0, sequence);
         jpeg.capture_ts = frame.capture_ts;
@@ -314,7 +501,11 @@ impl MjpegStreamHandler {
     }
 
     pub fn set_offline(&self) {
+        let mut encoder = self.jpeg_encoder.lock();
+        encoder.take();
+        JpegBackendKind::Inactive.store(&self.active_jpeg_backend);
         self.online.store(false, Ordering::SeqCst);
+        drop(encoder);
         let _ = self.frame_notify.send(());
     }
 
@@ -562,6 +753,80 @@ mod tests {
     use super::*;
     use crate::video::{format::Resolution, PixelFormat};
     use bytes::Bytes;
+
+    fn rgb_frame() -> VideoFrame {
+        let resolution = Resolution::new(64, 32);
+        VideoFrame::new(
+            Bytes::from(vec![128; 64 * 32 * 3]),
+            resolution,
+            PixelFormat::Rgb24,
+            64 * 3,
+            0,
+        )
+    }
+
+    #[test]
+    fn failed_quality_replacement_keeps_the_working_encoder() {
+        let frame = rgb_frame();
+        let mut state = JpegEncoderState::new(&frame, 80, JpegBackendKind::Software).unwrap();
+        // RGB24 is not supported by the V4L2 JPEG path, independent of hardware.
+        assert!(state
+            .recreate_for_quality(&frame, 60, JpegBackendKind::V4l2)
+            .is_err());
+        assert_eq!(state.quality, 80);
+        assert!(matches!(state.encoder, JpegBackend::Software(_)));
+        let jpeg = state.encode(&frame, 1).unwrap();
+        let decoded = turbojpeg::decompress(&jpeg.data, turbojpeg::PixelFormat::RGB).unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 32));
+        state.set_quality(40).unwrap();
+        assert_eq!(state.quality, 40);
+    }
+
+    #[test]
+    fn auto_falls_back_to_software_and_forced_failure_is_reported() {
+        let frame = rgb_frame();
+        let state = JpegEncoderState::new(&frame, 80, JpegBackendKind::Auto).unwrap();
+        assert!(matches!(state.encoder, JpegBackend::Software(_)));
+        let handler = Arc::new(MjpegStreamHandler::with_drop_limit(0));
+        let _guard = ClientGuard::new("jpeg-failure".into(), handler.clone());
+        handler.set_online();
+        handler.set_encoder_backend(&EncoderType::V4l2m2m);
+        assert!(handler.try_update_frame(frame.clone()).is_err());
+        assert_eq!(handler.active_encoder(), None);
+        handler.set_encoder_backend(&EncoderType::Software);
+        assert!(handler.try_update_frame(frame).unwrap());
+        assert_eq!(handler.active_encoder(), Some("software"));
+    }
+
+    #[test]
+    fn reports_actual_mjpeg_backend_and_format_changes() {
+        let handler = Arc::new(MjpegStreamHandler::with_drop_limit(0));
+        let _guard = ClientGuard::new("jpeg-status".into(), handler.clone());
+        handler.set_encoder_backend(&EncoderType::Software);
+        handler.set_online();
+        assert_eq!(handler.active_encoder(), None);
+        assert!(handler
+            .try_update_frame(raw_frame(Resolution::new(64, 32), 1))
+            .unwrap());
+        assert_eq!(handler.active_encoder(), Some("software"));
+        let jpeg = handler.current_frame().unwrap();
+        assert!(handler.try_update_frame(jpeg).unwrap());
+        assert_eq!(handler.active_encoder(), Some("passthrough"));
+        let yuyv = VideoFrame::new(
+            Bytes::from(vec![128; 64 * 32 * 2]),
+            Resolution::new(64, 32),
+            PixelFormat::Yuyv,
+            64 * 2,
+            2,
+        );
+        assert!(handler.try_update_frame(yuyv).unwrap());
+        let encoded = handler.current_frame().unwrap();
+        let decoded = turbojpeg::decompress(encoded.data(), turbojpeg::PixelFormat::RGB).unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 32));
+        assert_eq!(handler.active_encoder(), Some("software"));
+        handler.set_offline();
+        assert_eq!(handler.active_encoder(), None);
+    }
     fn raw_frame(resolution: Resolution, sequence: u64) -> VideoFrame {
         VideoFrame::new(
             Bytes::from(vec![
@@ -580,6 +845,7 @@ mod tests {
     #[test]
     fn raw_cache_reuses_bytes_but_invalidates_on_input_and_quality_changes() {
         let handler = Arc::new(MjpegStreamHandler::with_drop_limit(0));
+        handler.set_encoder_backend(&EncoderType::Software);
         let _guard = ClientGuard::new("raw-test".into(), handler.clone());
         let resolution = Resolution::new(64, 32);
         handler.update_frame(raw_frame(resolution, 1));
@@ -623,6 +889,7 @@ mod tests {
     #[test]
     fn raw_duplicates_skip_publication_but_forced_refresh_reuses_jpeg() {
         let handler = Arc::new(MjpegStreamHandler::new());
+        handler.set_encoder_backend(&EncoderType::Software);
         let _guard = ClientGuard::new("raw-refresh-test".into(), handler.clone());
         let mut notifications = handler.subscribe();
         let resolution = Resolution::new(64, 32);

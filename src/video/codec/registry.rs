@@ -198,6 +198,20 @@ impl AvailableEncoder {
     }
 }
 
+/// A streaming format, including MJPEG which does not use a video encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCodec {
+    Mjpeg,
+    Video(VideoEncoderType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCodecCapability {
+    pub codec: StreamCodec,
+    pub backend: Option<EncoderBackend>,
+    pub is_hardware: bool,
+}
+
 /// Global encoder registry
 ///
 /// Detects and caches available encoders at startup.
@@ -205,6 +219,8 @@ impl AvailableEncoder {
 pub struct EncoderRegistry {
     /// Available encoders grouped by format
     encoders: HashMap<VideoEncoderType, Vec<AvailableEncoder>>,
+    /// MJPEG uses a separate encoder interface from the video codecs above.
+    jpeg_backends: Vec<EncoderBackend>,
     /// Detection resolution (used for testing)
     detection_resolution: (u32, u32),
 }
@@ -296,6 +312,7 @@ impl EncoderRegistry {
     pub fn new() -> Self {
         Self {
             encoders: HashMap::new(),
+            jpeg_backends: Vec::new(),
             detection_resolution: (0, 0),
         }
     }
@@ -307,6 +324,11 @@ impl EncoderRegistry {
         info!("Detecting available video encoders at {}x{}", width, height);
 
         self.encoders.clear();
+        #[cfg(target_os = "linux")]
+        let jpeg_hardware = super::v4l2_jpeg::V4l2JpegEncoder::available();
+        #[cfg(not(target_os = "linux"))]
+        let jpeg_hardware = false;
+        self.register_jpeg_backends(jpeg_hardware);
         self.detection_resolution = (width, height);
 
         // Create test context for encoder detection.
@@ -454,6 +476,7 @@ impl EncoderRegistry {
         use std::collections::HashSet;
 
         let mut backends = HashSet::new();
+        backends.extend(self.jpeg_backends.iter().copied());
         for encoders in self.encoders.values() {
             for encoder in encoders {
                 backends.insert(encoder.backend);
@@ -473,6 +496,50 @@ impl EncoderRegistry {
             if encoders.iter().any(|e| e.backend == backend) {
                 formats.push(*format);
             }
+        }
+        formats
+    }
+
+    fn register_jpeg_backends(&mut self, hardware: bool) {
+        self.jpeg_backends.clear();
+        if hardware {
+            self.jpeg_backends.push(EncoderBackend::V4l2m2m);
+        }
+        self.jpeg_backends.push(EncoderBackend::Software);
+    }
+
+    pub fn preferred_jpeg_backend(&self) -> Option<EncoderBackend> {
+        self.jpeg_backends.first().copied()
+    }
+
+    /// Return streaming formats in API order, including unavailable ones.
+    /// Backends represent detected preferences, not the currently active encoder.
+    pub fn stream_codecs(&self) -> Vec<StreamCodecCapability> {
+        let jpeg_backend = self.preferred_jpeg_backend();
+        std::iter::once(StreamCodecCapability {
+            codec: StreamCodec::Mjpeg,
+            backend: jpeg_backend,
+            is_hardware: jpeg_backend.is_some_and(|backend| backend.is_hardware()),
+        })
+        .chain(VideoEncoderType::ordered().into_iter().map(|codec| {
+            let encoder = self.best_available_encoder(codec);
+            StreamCodecCapability {
+                codec: StreamCodec::Video(codec),
+                backend: encoder.map(|encoder| encoder.backend),
+                is_hardware: encoder.is_some_and(|encoder| encoder.is_hardware),
+            }
+        }))
+        .collect()
+    }
+
+    pub fn format_ids_for_backend(&self, backend: EncoderBackend) -> Vec<&'static str> {
+        let mut formats: Vec<_> = self
+            .formats_for_backend(backend)
+            .into_iter()
+            .map(crate::video::codec_constraints::encoder_codec_to_id)
+            .collect();
+        if self.jpeg_backends.contains(&backend) {
+            formats.push("mjpeg");
         }
         formats
     }
@@ -516,6 +583,67 @@ impl Default for EncoderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_capabilities_are_registered_for_software_and_hardware() {
+        let mut registry = EncoderRegistry::new();
+        registry.register_jpeg_backends(false);
+        assert_eq!(
+            registry.preferred_jpeg_backend(),
+            Some(EncoderBackend::Software)
+        );
+        assert!(registry
+            .format_ids_for_backend(EncoderBackend::Software)
+            .contains(&"mjpeg"));
+        assert!(!registry
+            .available_backends()
+            .contains(&EncoderBackend::V4l2m2m));
+        registry.register_jpeg_backends(true);
+        assert_eq!(
+            registry.preferred_jpeg_backend(),
+            Some(EncoderBackend::V4l2m2m)
+        );
+        assert!(registry
+            .format_ids_for_backend(EncoderBackend::V4l2m2m)
+            .contains(&"mjpeg"));
+        assert!(registry
+            .available_backends()
+            .contains(&EncoderBackend::V4l2m2m));
+    }
+
+    #[test]
+    fn stream_codecs_use_registered_backends_and_preserve_order() {
+        let mut registry = EncoderRegistry::new();
+        registry.register_jpeg_backends(false);
+        registry.encoders.insert(
+            VideoEncoderType::H264,
+            vec![AvailableEncoder {
+                format: VideoEncoderType::H264,
+                codec_name: "libx264".into(),
+                backend: EncoderBackend::Software,
+                priority: 0,
+                is_hardware: false,
+            }],
+        );
+        let codecs = registry.stream_codecs();
+        assert_eq!(
+            codecs.iter().map(|item| item.codec).collect::<Vec<_>>(),
+            vec![
+                StreamCodec::Mjpeg,
+                StreamCodec::Video(VideoEncoderType::H264),
+                StreamCodec::Video(VideoEncoderType::H265),
+                StreamCodec::Video(VideoEncoderType::VP8),
+                StreamCodec::Video(VideoEncoderType::VP9),
+            ]
+        );
+        assert_eq!(codecs[0].backend, Some(EncoderBackend::Software));
+        assert_eq!(codecs[1].backend, Some(EncoderBackend::Software));
+        assert_eq!(codecs[2].backend, None);
+        registry.register_jpeg_backends(true);
+        let jpeg = registry.stream_codecs()[0];
+        assert_eq!(jpeg.backend, Some(EncoderBackend::V4l2m2m));
+        assert!(jpeg.is_hardware);
+    }
 
     #[test]
     fn test_video_encoder_type_display() {

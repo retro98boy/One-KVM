@@ -106,6 +106,10 @@ pub(crate) async fn apply_stream_config(
         || old_config.encoder != new_config.encoder
         || old_config.decoder != new_config.decoder
     {
+        state
+            .stream_manager
+            .mjpeg_handler()
+            .set_encoder_backend(&new_config.encoder);
         let encoder_backend = encoder_type_to_backend(new_config.encoder.clone());
         state
             .webrtc
@@ -120,7 +124,14 @@ pub(crate) async fn apply_stream_config(
             .await?;
     }
 
-    state.stream_manager.resume_capture_if_requested().await;
+    if old_config.encoder != new_config.encoder {
+        state
+            .stream_manager
+            .resume_capture_after_encoder_change()
+            .await;
+    } else {
+        state.stream_manager.resume_capture_if_requested().await;
+    }
 
     tracing::info!(
         "Stream config applied: encoder={:?}, bitrate={}",
