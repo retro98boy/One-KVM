@@ -3,7 +3,36 @@
 use super::*;
 use crate::video::capture::status::capture_recovery_status;
 use crate::video::codec::registry::EncoderRegistry;
-use hwcodec::rkmpp_dmabuf::{DmaEncoder, DmaEncoderConfig, DmaFormat};
+use hwcodec::rkmpp_dmabuf::{DmaEncoder as RkmppEncoder, DmaEncoderConfig, DmaFormat};
+use std::os::fd::OwnedFd;
+
+pub(super) enum DmaEncoder {
+    Rkmpp(RkmppEncoder),
+}
+
+impl DmaEncoder {
+    fn reconfigure(&mut self, bitrate: u32, gop: u32) -> std::result::Result<(), String> {
+        match self {
+            Self::Rkmpp(encoder) => encoder.reconfigure(bitrate, gop),
+        }
+    }
+
+    unsafe fn encode(
+        &mut self,
+        index: usize,
+        bytes_used: usize,
+        fresh_fd: Option<OwnedFd>,
+        pts_ms: i64,
+        force_idr: bool,
+    ) -> std::result::Result<Vec<u8>, String> {
+        match self {
+            // SAFETY: The caller holds the capture buffer's dequeue lease through this call.
+            Self::Rkmpp(encoder) => unsafe {
+                encoder.encode(index, bytes_used, fresh_fd, pts_ms, force_idr)
+            },
+        }
+    }
+}
 
 pub(super) fn eligible(config: &SharedVideoPipelineConfig) -> bool {
     if std::env::var("ONE_KVM_RKMPP_DMABUF").as_deref() == Ok("0") {
@@ -36,7 +65,7 @@ pub(super) fn prepare(
     let buffers = stream
         .export_dmabufs()
         .map_err(|e| AppError::VideoError(e.to_string()))?;
-    DmaEncoder::new(
+    RkmppEncoder::new(
         DmaEncoderConfig {
             width: config.resolution.width,
             height: config.resolution.height,
@@ -57,6 +86,7 @@ pub(super) fn prepare(
         },
         buffers,
     )
+    .map(DmaEncoder::Rkmpp)
     .map_err(AppError::VideoError)
 }
 
