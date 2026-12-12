@@ -26,6 +26,8 @@ pub(crate) mod meson_h264;
 #[cfg(target_os = "linux")]
 mod mjpeg_v4l2;
 #[cfg(target_os = "linux")]
+pub(crate) mod v4l2_common;
+#[cfg(target_os = "linux")]
 pub(crate) use mjpeg_v4l2::MjpegDmaFrame;
 
 pub use convert::{MjpegToNv12Decoder, PixelConverter, Yuv420pBuffer};

@@ -2,6 +2,10 @@
 //!
 //! This module provides V4L2 video capture, encoding, and streaming functionality.
 
+/// Retain the existing 120 FPS software bound for discovered and requested
+/// rates; actual hardware limits are negotiated separately.
+pub(crate) const MAX_VIDEO_FPS: u32 = 120;
+
 pub mod capture;
 pub mod capture_keep_alive;
 pub mod codec;

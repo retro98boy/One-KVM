@@ -1,8 +1,7 @@
 //! MJPEG decoder for Amlogic kernels exposing a V4L2 memory-to-memory device.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -15,6 +14,7 @@ use v4l2r::ioctl::{
 use v4l2r::memory::{MemoryType, MmapHandle};
 use v4l2r::{Format, PixelFormat, PlaneLayout, QueueType};
 
+use super::v4l2_common::open_device;
 use crate::error::{AppError, Result};
 use crate::video::format::Resolution;
 
@@ -117,12 +117,7 @@ impl MjpegV4l2Decoder {
     }
 
     fn open(device: &Path, resolution: Resolution, name: &str) -> Result<Self> {
-        let mut fd = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(device)
-            .map_err(video_error)?;
+        let mut fd = open_device(device).map_err(video_error)?;
         let capability: Capability = ioctl::querycap(&fd).map_err(video_error)?;
         let caps = capability.device_caps();
         let (input, output) = if caps.contains(Capabilities::VIDEO_M2M_MPLANE) {
