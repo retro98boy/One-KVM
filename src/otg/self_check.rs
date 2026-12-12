@@ -401,7 +401,30 @@ pub fn run(config: &crate::config::AppConfig) -> OtgSelfCheckResponse {
     }
 
     let gadget_names = list_dir_names(gadget_root);
-    let one_kvm_path = gadget_root.join("one-kvm");
+    let gadget_name = match crate::otg::configfs::resolved_gadget_name() {
+        Ok(name) => name,
+        Err(err) => {
+            push_otg_check(
+                &mut checks,
+                "gadget_name_valid",
+                false,
+                OtgSelfCheckLevel::Error,
+                "Validate OTG gadget name",
+                Some(err.to_string()),
+                None::<String>,
+            );
+            return build_response(
+                checks,
+                selected_udc,
+                None,
+                None,
+                None,
+                available_udcs,
+                vec![],
+            );
+        }
+    };
+    let one_kvm_path = gadget_root.join(&gadget_name);
     let one_kvm_exists = one_kvm_path.exists();
     if one_kvm_exists {
         push_otg_check(
@@ -431,7 +454,7 @@ pub fn run(config: &crate::config::AppConfig) -> OtgSelfCheckResponse {
 
     let other_gadgets = gadget_names
         .iter()
-        .filter(|name| name.as_str() != "one-kvm")
+        .filter(|name| name.as_str() != gadget_name.as_str())
         .cloned()
         .collect::<Vec<_>>();
     if other_gadgets.is_empty() {
@@ -688,15 +711,22 @@ pub fn run(config: &crate::config::AppConfig) -> OtgSelfCheckResponse {
             }
         }
 
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
         let missing_hid_devices = hid_functions
             .iter()
             .filter_map(|name| {
-                let index = name.strip_prefix("hid.usb")?.parse::<u8>().ok()?;
-                let dev_path = std::path::PathBuf::from(format!("/dev/hidg{}", index));
-                if dev_path.exists() {
-                    None
-                } else {
-                    Some(dev_path.display().to_string())
+                match crate::otg::hid::resolve_hid_device_path(&functions_path.join(name)) {
+                    Ok((path, major, minor))
+                        if std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                            meta.file_type().is_char_device()
+                                && meta.rdev() == libc::makedev(major, minor) as u64
+                        }) =>
+                    {
+                        None
+                    }
+                    Ok((path, _, _)) => Some(path.display().to_string()),
+                    Err(_) => Some(name.to_string()),
                 }
             })
             .collect::<Vec<_>>();

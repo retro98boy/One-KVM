@@ -472,12 +472,17 @@ impl OtgService {
             AppError::Internal(error)
         })?;
 
-        let mut manager = OtgGadgetManager::with_descriptor(
-            super::configfs::DEFAULT_GADGET_NAME,
-            desired.descriptor.clone(),
-        );
+        let gadget_name = match super::configfs::resolved_gadget_name() {
+            Ok(name) => name,
+            Err(e) => {
+                self.state.write().await.error = Some(e.to_string());
+                return Err(e);
+            }
+        };
 
-        let mut hid_paths = None;
+        let mut manager =
+            OtgGadgetManager::with_descriptor(&gadget_name, desired.descriptor.clone());
+
         // Add UAC BEFORE HID so the isochronous endpoint gets a
         // lower hardware endpoint number.  DWC3 seems to have
         // trouble with isochronous transfers on higher-numbered
@@ -492,58 +497,39 @@ impl OtgService {
             None
         };
 
-        if let Some(hid_functions) = desired.hid_functions.clone() {
-            let mut paths = HidDevicePaths {
-                udc: Some(udc.clone()),
-                keyboard_leds_enabled: desired.keyboard_leds,
-                ..Default::default()
-            };
-
+        if let Some(ref hid_functions) = desired.hid_functions {
             if hid_functions.keyboard {
-                match manager.add_keyboard(desired.keyboard_leds) {
-                    Ok(kb) => paths.keyboard = Some(kb),
-                    Err(e) => {
-                        let error = format!("Failed to add keyboard HID function: {}", e);
-                        self.state.write().await.error = Some(error.clone());
-                        return Err(AppError::Internal(error));
-                    }
+                if let Err(e) = manager.add_keyboard(desired.keyboard_leds) {
+                    let error = format!("Failed to add keyboard HID function: {}", e);
+                    self.state.write().await.error = Some(error.clone());
+                    return Err(AppError::Internal(error));
                 }
             }
 
             if hid_functions.mouse_relative {
-                match manager.add_mouse_relative() {
-                    Ok(rel) => paths.mouse_relative = Some(rel),
-                    Err(e) => {
-                        let error = format!("Failed to add relative mouse HID function: {}", e);
-                        self.state.write().await.error = Some(error.clone());
-                        return Err(AppError::Internal(error));
-                    }
+                if let Err(e) = manager.add_mouse_relative() {
+                    let error = format!("Failed to add relative mouse HID function: {}", e);
+                    self.state.write().await.error = Some(error.clone());
+                    return Err(AppError::Internal(error));
                 }
             }
 
             if hid_functions.mouse_absolute {
-                match manager.add_mouse_absolute() {
-                    Ok(abs) => paths.mouse_absolute = Some(abs),
-                    Err(e) => {
-                        let error = format!("Failed to add absolute mouse HID function: {}", e);
-                        self.state.write().await.error = Some(error.clone());
-                        return Err(AppError::Internal(error));
-                    }
+                if let Err(e) = manager.add_mouse_absolute() {
+                    let error = format!("Failed to add absolute mouse HID function: {}", e);
+                    self.state.write().await.error = Some(error.clone());
+                    return Err(AppError::Internal(error));
                 }
             }
 
             if hid_functions.consumer {
-                match manager.add_consumer_control() {
-                    Ok(consumer) => paths.consumer = Some(consumer),
-                    Err(e) => {
-                        let error = format!("Failed to add consumer HID function: {}", e);
-                        self.state.write().await.error = Some(error.clone());
-                        return Err(AppError::Internal(error));
-                    }
+                if let Err(e) = manager.add_consumer_control() {
+                    let error = format!("Failed to add consumer HID function: {}", e);
+                    self.state.write().await.error = Some(error.clone());
+                    return Err(AppError::Internal(error));
                 }
             }
 
-            hid_paths = Some(paths);
             debug!("HID functions added to gadget");
         }
 
@@ -592,6 +578,24 @@ impl OtgService {
             self.state.write().await.error = Some(error.clone());
             return Err(cleanup_manager_or_combine(&mut manager, error));
         }
+
+        let hid_paths = if desired.hid_functions.is_some() {
+            if let Err(e) = manager.ensure_hid_device_nodes() {
+                let error = format!("Failed to prepare HID device nodes: {}", e);
+                self.state.write().await.error = Some(error.clone());
+                return Err(cleanup_manager_or_combine(&mut manager, error));
+            }
+            match manager.resolve_hid_device_paths(Some(udc.clone()), desired.keyboard_leds) {
+                Ok(paths) => Some(paths),
+                Err(e) => {
+                    let error = format!("Failed to resolve HID device paths: {}", e);
+                    self.state.write().await.error = Some(error.clone());
+                    return Err(cleanup_manager_or_combine(&mut manager, error));
+                }
+            }
+        } else {
+            None
+        };
 
         let network_usb_interface = match network_func.as_ref() {
             Some(function) => match function.interface_name(manager.gadget_path()) {

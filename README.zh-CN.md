@@ -67,6 +67,9 @@ MJPEG 运行时，`/api/stream/status` 的 `mjpeg_encoder` 显示实际使用的
 
 预编译文件在 [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases)。
 
+在一台主机上运行多个 OTG 实例时，需要为每个实例使用独立的 UDC，并设置不同的
+`ONE_KVM_OTG_GADGET_NAME`。默认的 gadget 名称为 `one-kvm`，HID 设备编号由内核分配。
+
 ### 使用 deb 安装（Debian / Ubuntu）
 
 从 Releases 下载与本机架构匹配的 `one-kvm_*.deb`，在包所在目录执行：

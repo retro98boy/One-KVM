@@ -9,7 +9,7 @@ use super::function::GadgetFunction;
 use super::report_desc::{
     CONSUMER_CONTROL, KEYBOARD, KEYBOARD_WITH_LED, MOUSE_ABSOLUTE, MOUSE_RELATIVE,
 };
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 #[derive(Debug, Clone)]
 pub enum HidFunctionType {
@@ -114,6 +114,167 @@ impl HidFunction {
 
     pub fn device_path(&self) -> PathBuf {
         PathBuf::from(format!("/dev/hidg{}", self.instance))
+    }
+}
+
+fn parse_dev_numbers(content: &str) -> Result<(u32, u32)> {
+    let trimmed = content.trim();
+    let (major_str, minor_str) = trimmed.split_once(':').ok_or_else(|| {
+        AppError::Internal(format!("Invalid HID dev attribute format: '{}'", trimmed))
+    })?;
+    let major = major_str.trim().parse::<u32>().map_err(|e| {
+        AppError::Internal(format!("Invalid HID major number '{}': {}", major_str, e))
+    })?;
+    let minor = minor_str.trim().parse::<u32>().map_err(|e| {
+        AppError::Internal(format!("Invalid HID minor number '{}': {}", minor_str, e))
+    })?;
+    Ok((major, minor))
+}
+
+fn read_hid_dev_numbers(func_path: &Path) -> Result<(u32, u32)> {
+    let dev_attr = func_path.join("dev");
+    let content = std::fs::read_to_string(&dev_attr).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to read HID dev attribute {}: {}",
+            dev_attr.display(),
+            e
+        ))
+    })?;
+    parse_dev_numbers(&content)
+}
+
+fn hid_device_path_for_minor(minor: u32) -> PathBuf {
+    PathBuf::from(format!("/dev/hidg{}", minor))
+}
+
+pub(super) fn resolve_hid_device_path(func_path: &Path) -> Result<(PathBuf, u32, u32)> {
+    let (major, minor) = read_hid_dev_numbers(func_path)?;
+    Ok((hid_device_path_for_minor(minor), major, minor))
+}
+
+pub(super) struct CreatedHidNode {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    rdev: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ensure_hid_device_node(
+    path: &Path,
+    major: u32,
+    minor: u32,
+) -> Result<Option<CreatedHidNode>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let dev_t = libc::makedev(major, minor);
+    let expected_rdev = dev_t as u64;
+    let inspect = || -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_char_device() && meta.rdev() == expected_rdev => {
+                Ok(true)
+            }
+            Ok(_) => Err(AppError::Internal(format!(
+                "HID device node {} already exists with a different identity",
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(AppError::Internal(format!(
+                "Failed to inspect HID device node {}: {}",
+                path.display(),
+                e
+            ))),
+        }
+    };
+    if inspect()? {
+        return Ok(None);
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+        AppError::Internal(format!("Invalid HID device path {}: {}", path.display(), e))
+    })?;
+    // SAFETY: c_path is NUL-terminated and dev_t is a valid device number;
+    // mknod is atomic and does not replace an existing node.
+    let rc = unsafe { libc::mknod(c_path.as_ptr(), (libc::S_IFCHR | 0o600) as _, dev_t) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists && inspect()? {
+            return Ok(None);
+        }
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.raw_os_error() == Some(libc::EROFS)
+        {
+            debug!(
+                "Skipping mknod for {} ({}:{}): {}; waiting for device manager",
+                path.display(),
+                major,
+                minor,
+                err
+            );
+            return Ok(None);
+        }
+        return Err(AppError::Internal(format!(
+            "Failed to create HID device node {} ({}:{}): {}",
+            path.display(),
+            major,
+            minor,
+            err
+        )));
+    }
+
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to inspect HID device node {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    if !meta.file_type().is_char_device() || meta.rdev() != expected_rdev {
+        return Err(AppError::Internal(format!(
+            "HID device node {} changed during creation",
+            path.display()
+        )));
+    }
+    debug!(
+        "Created HID device node {} ({}:{})",
+        path.display(),
+        major,
+        minor
+    );
+    Ok(Some(CreatedHidNode {
+        path: path.to_path_buf(),
+        device: meta.dev(),
+        inode: meta.ino(),
+        rdev: expected_rdev,
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn ensure_hid_device_node(
+    _path: &Path,
+    _major: u32,
+    _minor: u32,
+) -> Result<Option<CreatedHidNode>> {
+    Ok(None)
+}
+
+impl CreatedHidNode {
+    pub(super) fn remove(self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+                if meta.file_type().is_char_device()
+                    && meta.dev() == self.device
+                    && meta.ino() == self.inode
+                    && meta.rdev() == self.rdev
+                {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
     }
 }
 

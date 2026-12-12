@@ -76,6 +76,10 @@ the configured or currently active encoder.
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/mofeng-git/One-KVM/releases).
 
+To run multiple OTG instances on one host, assign each one a separate UDC
+and a unique `ONE_KVM_OTG_GADGET_NAME`. The default gadget name is
+`one-kvm`; HID device numbers are assigned by the kernel.
+
 ### Install with deb (Debian / Ubuntu)
 
 Download the `one-kvm_*.deb` matching your architecture from Releases, then run the following from the directory containing the package:
